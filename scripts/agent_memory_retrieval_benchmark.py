@@ -551,12 +551,30 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Write a private manifest-bound success attestation (migration actor only).",
     )
+    parser.add_argument(
+        "--attest-carryforward",
+        action="store_true",
+        help=(
+            "Write a private success attestation for an upgraded Runtime that will "
+            "carry a rolled-back cutover forward (migration actor only)."
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    if bool(getattr(args, "attest_success", False)) and list(getattr(args, "case_id", []) or []):
+    attest_success = bool(getattr(args, "attest_success", False))
+    attest_carryforward = bool(getattr(args, "attest_carryforward", False))
+    if attest_success and attest_carryforward:
+        payload = {"status": "error", "error": "success_attestation_modes_are_exclusive"}
+        print(
+            json.dumps(payload, ensure_ascii=True, indent=2)
+            if bool(getattr(args, "json", False))
+            else "retrieval-benchmark=error success_attestation_modes_are_exclusive"
+        )
+        return 2
+    if (attest_success or attest_carryforward) and list(getattr(args, "case_id", []) or []):
         payload = {"status": "error", "error": "success_attestation_forbids_case_selection"}
         print(
             json.dumps(payload, ensure_ascii=True, indent=2)
@@ -568,7 +586,7 @@ def main() -> int:
         os.environ.get(name, "").strip()
         for name in (
             "AGENT_MEMORY_TASK_ID", "AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID",
-            "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID",
         )
     ):
         # The raw nonce exists only in this process. Observability persists its
@@ -1069,7 +1087,7 @@ def main() -> int:
         "worker_lifecycle": worker_lifecycle,
         "records": output_records,
     }
-    if bool(getattr(args, "attest_success", False)):
+    if attest_success or attest_carryforward:
         import agent_memory_shadow
 
         try:
@@ -1086,11 +1104,20 @@ def main() -> int:
             if not mandatory_passed:
                 raise DatasetError("success_attestation_requires_mandatory_auto_archive_case")
             config_digest = agent_memory_shadow.production_config_sha256()
-            output["success_attestation"] = agent_memory_shadow.write_benchmark_attestation(
-                output,
-                dataset_sha256=str(dataset.get("sha256") or ""),
-                production_config_digest=config_digest,
-            )
+            if attest_carryforward:
+                output["carryforward_attestation"] = (
+                    agent_memory_shadow.write_carryforward_benchmark_attestation(
+                        output,
+                        dataset_sha256=str(dataset.get("sha256") or ""),
+                        production_config_digest=config_digest,
+                    )
+                )
+            else:
+                output["success_attestation"] = agent_memory_shadow.write_benchmark_attestation(
+                    output,
+                    dataset_sha256=str(dataset.get("sha256") or ""),
+                    production_config_digest=config_digest,
+                )
         except (DatasetError, RuntimeError, OSError, ValueError) as exc:
             output["status"] = "error"
             output["attestation_error"] = {

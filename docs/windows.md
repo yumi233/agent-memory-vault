@@ -13,7 +13,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 
 `Bypass` 只作用于这一个 PowerShell 进程。安装器会检查 Python/Git、创建私有虚拟环境、安装可校验 Runtime、从 Runtime 自带模板初始化 Vault、创建首个 Git 基线，并让 Runtime 保持 `state_migration_required`。随后它显式初始化或迁移 state v4、只读 verify、安装所选 Hook，最后由 `migrate verify --publish-ready` 在同一维护锁内重建并核验派生索引、check/doctor 和 Hook 后提交切换。它不会安装可选的大型向量依赖。
 
-新装生成的 TOML 默认启用 `[write_gateway] mode="enforce", full_vault=true`，writer 协议为 2、state schema 为 4，canonical actors 为 `codex`、`claude`、`ailu`；未知 actor 统一拒绝。
+新装生成的 TOML 默认启用 `[write_gateway] mode="enforce", full_vault=true`，writer 协议为 2、state schema 为 4，canonical actors 为 `codex`、`claude`、`antigravity`；未知 actor 统一拒绝。
 
 ## 新装与升级状态机
 
@@ -54,7 +54,7 @@ $memoryctl = Join-Path $runtime 'scripts\memoryctl'
 `write read-target → prepare → apply`；不要先直接编辑再补 claim。
 claim 是 active intent 的会话归属投影，真正排他权是 canonical path lease 与单调
 `fencing_token`。人工或 Obsidian 已改文件时，重新基于当前内容 prepare，或让
-Codex/Claude 在明确用户授权下使用 `adopt_external: true`；Ailu 不自动 adopt。
+宿主在明确用户授权下使用 `adopt_external: true`；不会自动 adopt。
 
 Python 会直接加载 Runtime TOML，PowerShell 不需要模拟 Bash 的 `source .env`。
 

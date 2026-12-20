@@ -12,9 +12,7 @@ Mutating actions return only bounded metadata, hashes, relative paths, and safe
 reason codes.  The explicit read-target action returns one bounded current
 Markdown file to the host but never logs it.  Proposal Markdown, search
 excerpts, diffs, evidence text, and confirmation text are never printed by the
-mutating actions or written to persistent logs. Ailu also disables the optional
-private proposal snapshot in the intent database, leaving only its hashes and
-byte/line counts.
+mutating actions or written to persistent logs.
 """
 from __future__ import annotations
 
@@ -39,7 +37,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
-from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
+import agent_memory_hosts as agent_hosts
+from agent_memory_env import RuntimeStateBusyError, RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 from agent_memory_lock import private_lock
 from agent_memory_state import (
     POSIX_PERMISSION_MODEL,
@@ -57,9 +56,9 @@ import agent_memory_retrieve as memory_retrieve
 import agent_memory_safety as memory_safety
 
 
-SUPPORTED_WRITER_ACTORS = ("codex", "claude", "ailu")
-ACTOR = "ailu"
-ASSERTED_BY_VALUES = {"user", "claude", "codex", "opencode"}
+SUPPORTED_WRITER_ACTORS = agent_hosts.CANONICAL_WRITER_ACTORS
+ACTOR = ""
+ASSERTED_BY_VALUES = set(agent_hosts.ASSERTED_BY_VALUES)
 WRITABLE_ACTIONS = {"ADD", "UPDATE", "ADOPT", "MIGRATE_LEGACY_SCOPE"}
 MEMORY_STATUSES = {"active", "pending_verification", "outdated", "archived"}
 CONTENT_UPDATE_STATUSES = {"active", "pending_verification"}
@@ -186,7 +185,7 @@ def _error_message(reason_code: str) -> str:
         "RISK_CLASS_REQUIRED": "active 项目、工作流或决策记忆必须显式声明 risk_class。",
         "SCOPE_METADATA_INVALID": "目标或提案不属于当前创作记忆范围。",
         "SESSION_REQUIRED": "插件没有独立的 Agent Memory 会话，不能写入。",
-        "STATE_SNAPSHOT_BUSY": "Agent Memory 状态正在变化，请稍后重新查询。",
+        "STATE_SNAPSHOT_BUSY": "Agent Memory 状态正在变化（体检或别的会话正在写），不是故障；过一分钟重新查询，不要跑 migrate。",
         "SOURCE_METADATA_INVALID": "记忆来源信息不完整或不受支持。",
         "STATUS_TRANSITION_FORBIDDEN": "请求的记忆状态转换不在允许的前向治理路径中。",
         "STATUS_TRANSITION_INVALID": "状态转换只能修改受控的时态元数据，不能同时改写正文或其他字段。",
@@ -197,6 +196,7 @@ def _error_message(reason_code: str) -> str:
         "TARGET_ALREADY_EXISTS": "准备新建的目标已经存在，需要重新选择或改为更新。",
         "TARGET_CHANGED_AFTER_CLAIM": "认领后目标内容发生变化，已停止写入。",
         "TARGET_MISSING": "准备更新的目标已不存在，请重新准备。",
+        "TARGET_NAME_INVALID": "目标文件名不能包含控制字符（如换行），在 macOS/Linux 上也不能包含反斜杠。",
         "TARGET_PARENT_MISSING": "目标目录不存在，请先选择现有的正式记忆目录。",
         "TARGET_REQUIRED": "新建记忆前必须先选择具体保存文件。",
         "TARGET_RECOMMENDATION_CONFLICT": "选择的目标与查重结果不一致，需要人工确认合并。",
@@ -211,7 +211,7 @@ def _error_message(reason_code: str) -> str:
         "ATOMIC_CONDITIONAL_WRITE_UNAVAILABLE": "当前文件系统不支持安全的原子条件写入，未修改目标记忆。",
         "USER_CONFIRMATION_REQUIRED": "只有用户本人明确确认后才能写入正式记忆。",
         "WRITE_LOCK_TIMEOUT": "另一项正式记忆写入仍在进行，请稍后重试。",
-        "GLOBAL_SCOPE_TARGET_INVALID": "Ailu 的 global 范围只能访问用户记忆目录。",
+        "OTHER_SESSION_CLOSEOUT_PENDING": "另一个会话刚写入的记忆还没收尾，本次没有落盘、提案已关闭；过一两分钟重新执行整次写入（prepare 再 apply）。",
     }
     return messages.get(reason_code, "正式记忆写入协议已停止本次操作。")
 
@@ -223,16 +223,15 @@ def _raise(reason_code: str, *, retryable: bool = False) -> None:
 
 def _writable_agent_scopes(actor: str) -> set[str]:
     scopes = {"shared"}
-    if actor in {"codex", "claude"}:
+    if actor in agent_hosts.AGENT_HOST_SET:
         scopes.add(actor)
     return scopes
 
 
 def _reconciliation_agent_scope(actor: str) -> str:
-    # Search interprets a host-specific scope as ``shared OR self``. Ailu must
-    # remain on the literal shared filter so malformed/private rows never enter
-    # its reconciliation candidate set.
-    return actor if actor in {"codex", "claude"} else "shared"
+    # Search interprets a host-specific scope as ``shared OR self``; any other
+    # identity stays on the literal shared filter.
+    return actor if actor in agent_hosts.AGENT_HOST_SET else "shared"
 
 
 def _raw_session_id(explicit: str = "") -> str:
@@ -260,7 +259,26 @@ def writer_lock(timeout: float) -> Iterator[None]:
         ) from exc
 
 
-def _read_request() -> dict[str, Any]:
+def _stdin_is_terminal() -> bool:
+    try:
+        return bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _read_request(action: str = "") -> dict[str, Any]:
+    if _stdin_is_terminal():
+        # Reading a terminal would block forever while memoryctl holds the
+        # shared shadow-activity lock (2026-11-30: an agent's bare
+        # ``write list`` hung for hours). ``list`` has a complete default
+        # request; every other action needs real input, so fail fast.
+        if action == "list":
+            return {"schema_version": SCHEMA_VERSION}
+        raise MemoryWriteError(
+            "REQUEST_INVALID",
+            "写入网关的请求要从标准输入给，例如 "
+            f"echo '{{\"schema_version\":{SCHEMA_VERSION}}}' | memoryctl --actor <身份> write list --json。",
+        )
     max_request_bytes = max(write_intent.MAX_PROPOSAL_BYTES * 4 + 256 * 1024, 1024 * 1024)
     payload = sys.stdin.buffer.read(max_request_bytes + 1)
     if len(payload) > max_request_bytes:
@@ -403,7 +421,7 @@ def _allow_supporting_document(
     """Narrowly admit supporting README files to deterministic migrations.
 
     Supporting documents remain excluded from ordinary retrieval and writes.
-    The governance exception is limited to Codex/Claude, the exact
+    The governance exception is limited to interactive hosts, the exact
     byte-preserving governance migration operation, Doctor's shared formal
     body boundary, and directory-index README paths.  Legacy-scope migration
     keeps its existing separately validated exception.
@@ -411,7 +429,7 @@ def _allow_supporting_document(
 
     if legacy_scope_migration:
         return True
-    if ACTOR not in {"codex", "claude"} or operation != "governance_migration":
+    if ACTOR not in agent_hosts.AGENT_HOST_SET or operation != "governance_migration":
         return False
     relative = Path(target.rel_path)
     if not memory_index.is_formal_body_document(relative):
@@ -426,7 +444,7 @@ def _allow_supporting_document(
 def _existing_statuses_for_operation(operation: str) -> set[str] | None:
     """Return the exact existing-document states one host operation may read."""
 
-    if ACTOR not in {"codex", "claude"}:
+    if ACTOR not in agent_hosts.AGENT_HOST_SET:
         return None
     if operation == "governance_migration":
         return memory_index.GOVERNANCE_MIGRATION_STATUSES
@@ -473,20 +491,11 @@ def _scope_request(
                 legacy_scope_app_id=legacy_scope_app_id,
             )
         if target is not None and _is_governance_target(target.path):
-            if ACTOR == "ailu":
-                raise memory_retrieve.RetrievalProtocolError("GOVERNANCE_SCOPE_FORBIDDEN")
             normalized_app = memory_retrieve._normalized_identifier(app_id)
             normalized_project = memory_retrieve._normalized_identifier(project_id)
             if normalized_app != GOVERNANCE_APP_ID or normalized_project not in GOVERNANCE_PROJECT_IDS:
                 raise memory_retrieve.RetrievalProtocolError("GOVERNANCE_SCOPE_INVALID")
             return GOVERNANCE_APP_ID, normalized_project
-        if ACTOR == "ailu":
-            normalized_app, normalized_project = memory_retrieve.validate_ailu_scope_request(app_id, project_id)
-            if target is not None and normalized_project == "global":
-                parts = Path(target.rel_path).parts
-                if not parts or parts[0] != "用户记忆":
-                    raise memory_retrieve.RetrievalProtocolError("GLOBAL_SCOPE_TARGET_INVALID")
-            return normalized_app, normalized_project
         normalized_app = memory_retrieve._normalized_identifier(app_id)
         normalized_project = memory_retrieve._normalized_identifier(project_id)
         if not normalized_app or "," in normalized_app:
@@ -525,8 +534,6 @@ def _validate_writer_markdown(
     if memory_retrieve._contains_secret(text):
         _raise("SECRET_MATERIAL")
     if _is_governance_target(path):
-        if ACTOR == "ailu":
-            _raise("GOVERNANCE_SCOPE_FORBIDDEN")
         if app_id != GOVERNANCE_APP_ID or project_id not in GOVERNANCE_PROJECT_IDS:
             _raise("GOVERNANCE_SCOPE_INVALID")
         return {
@@ -682,7 +689,7 @@ def _status_transition_request(request: dict[str, Any]) -> tuple[str, str, str]:
     if operation not in {"content_update", "status_transition", "governance_migration"}:
         _raise("REQUEST_INVALID")
     if operation == "governance_migration":
-        if ACTOR not in {"codex", "claude"}:
+        if ACTOR not in agent_hosts.AGENT_HOST_SET:
             _raise("STATUS_TRANSITION_FORBIDDEN")
         if request.get("target_status") or request.get("transition_reason"):
             _raise("REQUEST_INVALID")
@@ -691,7 +698,7 @@ def _status_transition_request(request: dict[str, Any]) -> tuple[str, str, str]:
         if request.get("target_status") or request.get("transition_reason"):
             _raise("REQUEST_INVALID")
         return operation, "", ""
-    if ACTOR not in {"codex", "claude"}:
+    if ACTOR not in agent_hosts.AGENT_HOST_SET:
         _raise("STATUS_TRANSITION_FORBIDDEN")
     target_status = _required_string(request, "target_status", max_chars=64).casefold()
     if target_status not in MEMORY_STATUSES:
@@ -1835,7 +1842,25 @@ def _external_dirty_against_head(
     return not write_intent._git_path_matches_worktree(git_head, repo_rel_path)
 
 
+def _target_name_is_safe(raw_target: str) -> bool:
+    """Reject control characters anywhere and backslashes on POSIX.
+
+    A newline in a file name could forge lines in the generated INDEX.md, and a
+    POSIX backslash slips past the path-policy floor, which treats it as a
+    separator (audit run-1, section 5 and hardening item 9).  Only new writes
+    are gated here; closeout still resolves whatever already exists.
+    """
+    text = str(raw_target or "")
+    if any(unicodedata.category(character) == "Cc" for character in text):
+        return False
+    if os.sep == "/" and "\\" in text:
+        return False
+    return True
+
+
 def _formal_target(raw_target: str) -> write_intent.CanonicalTarget:
+    if not _target_name_is_safe(raw_target):
+        _raise("TARGET_NAME_INVALID")
     try:
         target = write_intent.canonical_target(raw_target)
     except write_intent.IntentError as exc:
@@ -1931,7 +1956,7 @@ def read_target(request: dict[str, Any], *, raw_session_id: str) -> dict[str, An
         _raise("REQUEST_INVALID")
     if (
         governed_operation in {"status_transition", "governance_migration"}
-        and ACTOR not in {"codex", "claude"}
+        and ACTOR not in agent_hosts.AGENT_HOST_SET
     ):
         _raise("STATUS_TRANSITION_FORBIDDEN")
     _validate_governance_migration_target(
@@ -2132,7 +2157,9 @@ def _promote_user_direct_exact_noop(
     cleanup preserves the same fact, or can return MERGE_REQUIRED solely because
     its generic coverage threshold is low. Neither result should discard the
     requested byte change when the only reconciled candidate is the already
-    CAS-bound target. Promotion is deliberately narrow: the existing target and
+    CAS-bound target. Low lexical coverage can also produce ADD; that action is
+    promoted only when the selected target is the sole reconciled candidate.
+    Promotion is deliberately narrow: the existing target and
     either the recommendation or the sole candidate must be the same canonical
     path, the hashes must differ, and the source metadata must bind the request
     directly to the user. Multiple or cross-target candidates remain blocking.
@@ -2143,7 +2170,13 @@ def _promote_user_direct_exact_noop(
         and candidate_target_keys == {selected_target_key}
     )
     if (
-        action in {"NOOP", "MERGE_REQUIRED"}
+        (
+            action in {"NOOP", "MERGE_REQUIRED"}
+            or (
+                action == "ADD"
+                and candidate_target_keys == {selected_target_key}
+            )
+        )
         and target_exists
         and target_canonical_sha256 != proposal_canonical_sha256
         and exact_target
@@ -2192,7 +2225,7 @@ def _legacy_scope_identifiers(
     project_id = _legacy_scope_scalar(requested_project_id)
     legacy_app_id = _legacy_scope_scalar(legacy_scope_app_id)
     if (
-        actor not in {"codex", "claude"}
+        actor not in agent_hosts.AGENT_HOST_SET
         or legacy_app_id != app_id
         or project_id == "shared"
         or (project_id == "global" and parts[0] != "用户记忆")
@@ -2532,7 +2565,7 @@ def prepare(request: dict[str, Any], *, raw_session_id: str) -> dict[str, Any]:
     if adopt_external:
         if operation == "status_transition":
             _raise("STATUS_TRANSITION_INVALID")
-        if ACTOR not in {"codex", "claude"}:
+        if ACTOR not in agent_hosts.AGENT_HOST_SET:
             _raise("ADOPT_ACTOR_FORBIDDEN")
         if not target_exists:
             _raise("TARGET_MISSING")
@@ -2575,16 +2608,17 @@ def prepare(request: dict[str, Any], *, raw_session_id: str) -> dict[str, Any]:
             "proposal_canonical_sha256": digest.canonical_sha256,
         }
 
-    rows, warnings, backend_status = memory_closeout.search_memory(
-        summary,
-        limit=8,
-        no_zvec=not memory_closeout.SEMANTIC_ENABLED,
-        current_project=project_id,
-        read_only=True,
-        app_id=app_id,
-        agent_scope=_reconciliation_agent_scope(ACTOR),
-        project_id=project_id,
-        canonical_actor=ACTOR,
+    rows, warnings, backend_status = memory_closeout._unpack_search_memory_result(
+        memory_closeout.search_memory(
+            summary,
+            limit=8,
+            no_zvec=not memory_closeout.SEMANTIC_ENABLED,
+            current_project=project_id,
+            read_only=True,
+            app_id=app_id,
+            agent_scope=_reconciliation_agent_scope(ACTOR),
+            project_id=project_id,
+        )
     )
     if backend_status.get("sqlite", {}).get("status") != "ok":
         _raise("RECONCILE_UNAVAILABLE", retryable=True)
@@ -2945,17 +2979,10 @@ def _intent_scope_binding(
                 legacy_scope_app_id=app_id,
             )
         elif _is_governance_target(target.path):
-            if ACTOR == "ailu":
-                raise memory_retrieve.RetrievalProtocolError("GOVERNANCE_SCOPE_FORBIDDEN")
             app_id = memory_retrieve._normalized_identifier(app_id)
             project_id = memory_retrieve._normalized_identifier(project_id)
             if app_id != GOVERNANCE_APP_ID or project_id not in GOVERNANCE_PROJECT_IDS:
                 raise memory_retrieve.RetrievalProtocolError("GOVERNANCE_SCOPE_INVALID")
-        elif ACTOR == "ailu":
-            app_id, project_id = memory_retrieve.validate_ailu_scope_request(app_id, project_id)
-            parts = Path(target.rel_path).parts
-            if project_id == "global" and (not parts or parts[0] != "用户记忆"):
-                raise memory_retrieve.RetrievalProtocolError("GLOBAL_SCOPE_TARGET_INVALID")
         else:
             app_id = memory_retrieve._normalized_identifier(app_id)
             project_id = memory_retrieve._normalized_identifier(project_id)
@@ -3044,7 +3071,7 @@ def _validate_apply_request(
     confirmed_by = raw_confirmed_by.strip()
     confirmation_ref = raw_confirmation_ref.strip()
     if confirmed_by:
-        allowed_confirmers = {"user"} if ACTOR == "ailu" else {"user", ACTOR}
+        allowed_confirmers = {"user", ACTOR}
         if confirmed_by not in allowed_confirmers:
             _raise("USER_CONFIRMATION_REQUIRED")
     if confirmation_ref and (
@@ -3486,6 +3513,7 @@ def _terminalize_safe_concurrent_failure(
     *,
     raw_session_id: str,
     target: Path,
+    detail_code: str = "ATOMIC_CAS_REJECTED",
 ) -> None:
     """Close an intent only after the concurrent target bytes are back in place."""
 
@@ -3496,7 +3524,7 @@ def _terminalize_safe_concurrent_failure(
             raw_session_id=raw_session_id,
             outcome="failed",
             reason_code="TARGET_CHANGED_AFTER_CLAIM",
-            detail_code="ATOMIC_CAS_REJECTED",
+            detail_code=detail_code,
         )
     except (OSError, sqlite3.Error, ValueError, write_intent.IntentError) as exc:
         raise MemoryWriteError(
@@ -3693,18 +3721,119 @@ def _shutdown_process_group(
         raise _closeout_shutdown_failed()
 
 
+CLOSEOUT_LOCK_WAIT_MAX_SECONDS = 240.0
+
+
+def _other_session_uncommitted_claims(raw_session_id: str, target: Path) -> list[dict[str, Any]]:
+    """Return other sessions' claimed memory files that are still uncommitted.
+
+    Closeout refuses to generate INDEX while another session owns uncommitted
+    Markdown.  If two sessions each write a file before either closes out,
+    both closeouts refuse each other and neither proposal can be cancelled.
+    Checking under the writer lock before writing keeps at most one such
+    file in the worktree, so that mutual refusal cannot form.  This is a
+    preventive check: a ledger it cannot read leaves the decision to
+    closeout, which fails closed.  Each entry names the blocking file, the
+    owning session's hash prefix and how long ago it was claimed, so the
+    refused caller can tell the user whom it is waiting for.
+    """
+
+    own_hash = memory_claim.session_hash(raw_session_id)
+    try:
+        rows = memory_claim.all_active_claim_rows(read_only=True)
+    except (OSError, sqlite3.Error, ValueError, StateSecurityError, RuntimeTransitionError):
+        return []
+    try:
+        own_target = target.resolve(strict=False)
+    except OSError:
+        own_target = target
+    by_path: dict[Path, dict[str, Any]] = {}
+    for row in rows:
+        if str(row.get("actor", "")) == ACTOR and str(row.get("session_hash", "")) == own_hash:
+            continue
+        raw_path = Path(str(row.get("path", ""))).expanduser()
+        if not raw_path.is_absolute():
+            continue
+        try:
+            resolved = raw_path.resolve(strict=False)
+        except OSError:
+            continue
+        if resolved == own_target:
+            continue
+        by_path.setdefault(resolved, row)
+    if not by_path:
+        return []
+    try:
+        result = write_intent._run_git(
+            "status", "--porcelain=v1", "-z", "--", *sorted({str(path) for path in by_path})
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    git_root = Path(write_intent.GIT_ROOT)
+    now = dt.datetime.now(dt.timezone.utc)
+    blocking: list[dict[str, Any]] = []
+    for item in str(result.stdout).split("\0"):
+        if len(item) < 4:
+            continue
+        try:
+            dirty = (git_root / item[3:]).resolve(strict=False)
+        except OSError:
+            continue
+        row = by_path.get(dirty)
+        if row is None:
+            # A path git reports that maps to no claim still blocks: count it
+            # without details rather than letting the write through.
+            blocking.append({"rel_path": item[3:], "session": "", "age_minutes": None})
+            continue
+        claimed = memory_claim.parsed_time(str(row.get("claimed_at") or row.get("updated_at") or ""))
+        blocking.append({
+            "rel_path": str(row.get("rel_path") or item[3:]),
+            "session": str(row.get("session_hash", ""))[:8],
+            "age_minutes": (
+                max(0, int((now - claimed).total_seconds() // 60)) if claimed is not None else None
+            ),
+        })
+    return blocking
+
+
+def _peer_closeout_pending_error(blocking: list[dict[str, Any]]) -> MemoryWriteError:
+    message = _error_message("OTHER_SESSION_CLOSEOUT_PENDING")
+    first = blocking[0] if blocking else {}
+    if first.get("rel_path"):
+        detail = f"挡路的是 {first['rel_path']}"
+        extra = []
+        if first.get("session"):
+            extra.append(f"会话 {first['session']}")
+        if isinstance(first.get("age_minutes"), int):
+            extra.append(f"已过 {first['age_minutes']} 分钟")
+        if extra:
+            detail += f"（{'，'.join(extra)}）"
+        if len(blocking) > 1:
+            detail += f"，共 {len(blocking)} 份"
+        message = f"{message}{detail}。"
+    return MemoryWriteError("OTHER_SESSION_CLOSEOUT_PENDING", message, retryable=True)
+
+
 def _run_closeout(
     *,
     raw_session_id: str,
     timeout_seconds: float,
 ) -> dict[str, Any]:
     environment = os.environ.copy()
-    for key in ("CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+    for key in agent_hosts.HOST_NATIVE_SESSION_ENV_KEYS:
         environment.pop(key, None)
     environment["AGENT_MEMORY_SESSION_ID"] = raw_session_id
     environment["MEMORY_ACTOR"] = ACTOR
     environment.setdefault("PYTHONIOENCODING", "utf-8")
     environment.setdefault("PYTHONUTF8", "1")
+    # apply releases the writer lock before this child takes it again, and
+    # another session's prepare can hold it for tens of seconds under load.
+    # A 30 second wait lost that race (2026-11-29 20:27) and left the file
+    # written but unclosed; wait up to four minutes instead.  The wait does
+    # not eat into the closeout's own budget (see communicate below).
+    lock_wait = int(max(1.0, min(CLOSEOUT_LOCK_WAIT_MAX_SECONDS, timeout_seconds)))
     command = [
         PYTHON,
         str(CLOSEOUT_SCRIPT),
@@ -3717,10 +3846,9 @@ def _run_closeout(
         "manual",
         "--skip-audit",
         "--lock-timeout",
-        "30",
+        str(lock_wait),
     ]
-    if ACTOR != "ailu":
-        command.extend(["--session-id", raw_session_id])
+    command.extend(["--session-id", raw_session_id])
     popen_options: dict[str, Any] = {}
     if os.name == "nt":
         popen_options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -3741,7 +3869,12 @@ def _run_closeout(
         raise MemoryWriteError("CLOSEOUT_FAILED", _error_message("CLOSEOUT_FAILED")) from exc
     group_id = process.pid
     try:
-        stdout, stderr = process.communicate(timeout=max(timeout_seconds, 1))
+        # The lock wait is granted on top of the closeout budget: a child that
+        # waited long for the lock must still have its full budget to commit,
+        # otherwise it would be killed mid-commit and leave an interrupted
+        # index transaction.  A child that never gets the lock exits on its
+        # own with CLOSEOUT_LOCK_TIMEOUT before this deadline.
+        stdout, stderr = process.communicate(timeout=max(timeout_seconds, 1) + lock_wait)
     except subprocess.TimeoutExpired as exc:
         _shutdown_process_group(process, group_id)
         raise MemoryWriteError(
@@ -3969,7 +4102,7 @@ def _recover_expired_committed_content_update(
 ) -> dict[str, Any]:
     """Open one bounded lease for an exact externally committed proposal."""
 
-    if ACTOR not in {"codex", "claude"}:
+    if ACTOR not in agent_hosts.AGENT_HOST_SET:
         _raise("INTENT_EXPIRED")
     if not _approval_matches(intent, confirmation_ref, confirmed_by):
         _raise("APPROVAL_ALREADY_BOUND")
@@ -4056,7 +4189,7 @@ def _apply_locked(
     operation = str(intent.get("operation", "content_update")).casefold()
     if (
         operation in {"status_transition", "governance_migration"}
-        and ACTOR not in {"codex", "claude"}
+        and ACTOR not in agent_hosts.AGENT_HOST_SET
     ):
         _raise("STATUS_TRANSITION_FORBIDDEN")
     target_status = str(intent.get("target_status", "")).casefold()
@@ -4535,6 +4668,18 @@ def _apply_locked(
                 base_text=current.text,
                 proposal_text=proposal,
             )
+        blocking = _other_session_uncommitted_claims(raw_session_id, target.path)
+        if blocking:
+            # Nothing is written.  The other file's closeout will move HEAD,
+            # which already invalidates this proposal's base, so close it now
+            # and release the claim: the caller re-runs the whole write.
+            _terminalize_safe_concurrent_failure(
+                proposal_id,
+                raw_session_id=raw_session_id,
+                target=target.path,
+                detail_code="PEER_CLOSEOUT_PENDING",
+            )
+            raise _peer_closeout_pending_error(blocking)
         try:
             write_intent.assert_current_lease(
                 proposal_id,
@@ -4604,38 +4749,12 @@ def apply(
     # Never hold closeout.lock while spawning closeout, which acquires the same
     # lock. The DB path lease remains authoritative during this short hand-off.
     with writer_lock(lock_timeout):
-        try:
-            prepared = _apply_locked(request, raw_session_id=raw_session_id)
-        except MemoryWriteError as exc:
-            # A CAS rejection persists its terminal receipt before returning.
-            # Surface that first receipt immediately so a lost response and a
-            # replay converge on the same immutable outcome.
-            if exc.reason_code != "TARGET_CHANGED_AFTER_CLAIM":
-                raise
-            proposal_id = request.get("proposal_id")
-            if isinstance(proposal_id, str) and PROPOSAL_ID_RE.fullmatch(proposal_id):
-                try:
-                    shown = _authorized_intent_record(
-                        proposal_id,
-                        raw_session_id=raw_session_id,
-                    )
-                    terminal_intent = shown.get("intent")
-                    if (
-                        isinstance(terminal_intent, dict)
-                        and str(terminal_intent.get("status", ""))
-                        in {"failed", "cancelled", "expired"}
-                    ):
-                        return _terminal_response_with_claim_release(
-                            intent=terminal_intent,
-                            receipt=shown.get("receipt"),
-                            raw_session_id=raw_session_id,
-                            idempotent=False,
-                            stage="apply",
-                            operation_ok=False,
-                        )
-                except MemoryWriteError:
-                    pass
-            raise
+        terminal, prepared = _apply_locked_or_terminal(
+            request,
+            raw_session_id=raw_session_id,
+        )
+    if terminal is not None:
+        return terminal
     if not bool(prepared.get("closeout_required")):
         payload = prepared.get("payload")
         if not isinstance(payload, dict):
@@ -4667,6 +4786,47 @@ def apply(
         receipt=completed_receipt,
         idempotent=bool(prepared.get("proposal_already_written")),
     )
+
+
+def _apply_locked_or_terminal(
+    request: dict[str, Any],
+    *,
+    raw_session_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Run the locked apply; a persisted CAS rejection comes back as its receipt."""
+
+    try:
+        return None, _apply_locked(request, raw_session_id=raw_session_id)
+    except MemoryWriteError as exc:
+        # A CAS rejection persists its terminal receipt before returning.
+        # Surface that first receipt immediately so a lost response and a
+        # replay converge on the same immutable outcome.
+        if exc.reason_code != "TARGET_CHANGED_AFTER_CLAIM":
+            raise
+        proposal_id = request.get("proposal_id")
+        if isinstance(proposal_id, str) and PROPOSAL_ID_RE.fullmatch(proposal_id):
+            try:
+                shown = _authorized_intent_record(
+                    proposal_id,
+                    raw_session_id=raw_session_id,
+                )
+                terminal_intent = shown.get("intent")
+                if (
+                    isinstance(terminal_intent, dict)
+                    and str(terminal_intent.get("status", ""))
+                    in {"failed", "cancelled", "expired"}
+                ):
+                    return _terminal_response_with_claim_release(
+                        intent=terminal_intent,
+                        receipt=shown.get("receipt"),
+                        raw_session_id=raw_session_id,
+                        idempotent=False,
+                        stage="apply",
+                        operation_ok=False,
+                    ), {}
+            except MemoryWriteError:
+                pass
+        raise
 
 
 def cancel(request: dict[str, Any], *, raw_session_id: str) -> dict[str, Any]:
@@ -4910,7 +5070,7 @@ def parse_args() -> argparse.Namespace:
         description="Two-phase host API for formal Agent Memory writes.",
         allow_abbrev=False,
     )
-    parser.add_argument("--actor", choices=SUPPORTED_WRITER_ACTORS, default="ailu")
+    parser.add_argument("--actor", choices=SUPPORTED_WRITER_ACTORS, required=True)
     parser.add_argument("--session-id", default="")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--lock-timeout", type=float, default=15)
@@ -4944,7 +5104,7 @@ def main() -> int:
         else:
             assert_runtime_ready("write")
         raw_session_id = _raw_session_id(args.session_id)
-        request = _read_request()
+        request = _read_request(args.action)
         if args.action == "read-target":
             payload = read_target(request, raw_session_id=raw_session_id)
         elif args.action == "status":
@@ -4964,6 +5124,16 @@ def main() -> int:
                     payload = prepare(request, raw_session_id=raw_session_id)
                 else:
                     payload = cancel(request, raw_session_id=raw_session_id)
+    except RuntimeStateBusyError:
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "ok": False,
+            "stage": getattr(args, "action", "unknown"),
+            "status": "blocked",
+            "reason_code": "STATE_SNAPSHOT_BUSY",
+            "message": _error_message("STATE_SNAPSHOT_BUSY"),
+            "retryable": True,
+        }
     except RuntimeTransitionError:
         payload = {
             "schema_version": SCHEMA_VERSION,

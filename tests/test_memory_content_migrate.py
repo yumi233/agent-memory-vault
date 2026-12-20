@@ -262,7 +262,7 @@ class ContentMigrationTests(unittest.TestCase):
         *,
         missing_governance: bool = False,
     ) -> dict[str, object]:
-        target = vault / "项目" / "Ailu事实-插件ID.md"
+        target = vault / "项目" / "Studio事实-插件ID.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         review_line = "" if missing_governance else "review_after_days: 90\n"
         target.write_text(
@@ -271,21 +271,21 @@ class ContentMigrationTests(unittest.TestCase):
             "status: active\n"
             "agent_scope: shared\n"
             "app_id: agent-memory\n"
-            "project_id: ailu-plugin-id\n"
+            "project_id: studio-plugin-id\n"
             "temporal_policy: stable\n"
             f"{review_line}"
             "risk_class: action_sensitive\n"
-            "fact_key: ailu.plugin_id\n"
+            "fact_key: studio.plugin_id\n"
             "valid_from: 2026-08-25\n"
             "verified_at: 2026-08-25\n"
-            "---\n# Ailu plugin id\n",
+            "---\n# Studio plugin id\n",
             encoding="utf-8",
         )
         with mock.patch.object(memory_doctor, "VAULT_ROOT", vault), mock.patch.object(
             memory_index, "VAULT_ROOT", vault
         ):
             detail = memory_doctor.governance_metadata_migration_health()
-        rel_path = "项目/Ailu事实-插件ID.md"
+        rel_path = "项目/Studio事实-插件ID.md"
         return {
             "status": "error",
             "summary": {"pass": 0, "warn": 1, "fail": 1},
@@ -309,7 +309,7 @@ class ContentMigrationTests(unittest.TestCase):
         self.assertEqual(debt["governance_risk_automatic_documents"], 1)
         self.assertEqual(debt["temporal_failure_documents"], 1)
         serialized = json.dumps(debt, ensure_ascii=False)
-        self.assertNotIn("Ailu事实", serialized)
+        self.assertNotIn("Studio事实", serialized)
         self.assertNotIn("项目/", serialized)
 
         manual = json.loads(json.dumps(payload))
@@ -340,7 +340,7 @@ class ContentMigrationTests(unittest.TestCase):
             payload = self.governance_risk_payload(Path(raw))
         unsafe = json.loads(json.dumps(payload))
         detail = unsafe["checks"][0]["detail"]
-        detail["unsafe_documents"] = ["项目/Ailu事实-插件ID.md"]
+        detail["unsafe_documents"] = ["项目/Studio事实-插件ID.md"]
         detail["governed_documents"] += 1
         detail["manual_review_documents"] += 1
         with self.assertRaises(content_migrate.ContentMigrationError):
@@ -715,13 +715,13 @@ class ContentMigrationTests(unittest.TestCase):
         ))
         self.assertEqual(codex_risk_lane["unassigned_manual_review_count"], 2)
         self.assertEqual(claude_risk_lane["unassigned_manual_review_count"], 2)
-        with self.assertRaises(content_migrate.ContentMigrationError) as ailu:
+        with self.assertRaises(content_migrate.ContentMigrationError) as non_host:
             content_migrate.normalize_and_project_query_for_actor(
                 payload,
                 mode=content_migrate.GOVERNANCE_V4_MODE,
-                actor="ailu",
+                actor="human",
             )
-        self.assertEqual(ailu.exception.reason_code, "ACTOR_FORBIDDEN")
+        self.assertEqual(non_host.exception.reason_code, "ACTOR_FORBIDDEN")
 
     def test_governance_review_is_owner_lane_only_for_both_hosts(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -2101,7 +2101,7 @@ class ContentMigrationTests(unittest.TestCase):
             content_migrate.assert_doctor_migration_safe(payload, binding)
 
     def test_governance_allows_live_temporal_gap_owned_by_automatic_risk_lane(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         payload = governance_doctor_with_temporal_failure([target])
         binding = {
             "migration_candidate_documents": 0,
@@ -2120,7 +2120,7 @@ class ContentMigrationTests(unittest.TestCase):
         )
 
     def test_missing_fact_key_with_zero_fact_records_is_migration_scoped(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         payload = governance_doctor_with_missing_fact_key(target)
         binding = {
             "migration_candidate_documents": 0,
@@ -2142,7 +2142,7 @@ class ContentMigrationTests(unittest.TestCase):
                 )
 
     def test_governance_rejects_mixed_or_manual_only_temporal_gaps(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         outsider = "项目/Outside.md"
         safe_binding = {
             "migration_candidate_documents": 0,
@@ -2196,7 +2196,7 @@ class ContentMigrationTests(unittest.TestCase):
         self.assertEqual(unsafe.exception.reason_code, "DOCTOR_UNRELATED_FAILURE")
 
     def test_temporal_failure_detail_must_be_complete_and_canonical(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         binding = {
             "migration_candidate_documents": 1,
             "risk_candidate_documents": 0,
@@ -2249,7 +2249,7 @@ class ContentMigrationTests(unittest.TestCase):
             )
 
     def test_risk_mode_allows_only_safe_automatic_temporal_followup(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         payload = governance_doctor_with_temporal_failure([target])
         safe_binding = {
             "migration_candidate_documents": 0,
@@ -2284,7 +2284,7 @@ class ContentMigrationTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason_code, "DOCTOR_UNRELATED_FAILURE")
 
     def test_governance_final_temporal_failure_requires_risk_followup(self) -> None:
-        target = "项目/Ailu事实-插件ID.md"
+        target = "项目/Studio事实-插件ID.md"
         complete_binding = {
             "migration_candidate_documents": 0,
             "risk_candidate_documents": 1,

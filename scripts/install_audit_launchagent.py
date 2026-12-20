@@ -21,7 +21,13 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from agent_memory_env import load_config
+from agent_memory_env import (
+    RuntimeTransitionError,
+    assert_runtime_ready,
+    expand_path,
+    load_config,
+    runtime_transition_status,
+)
 from agent_memory_lock import private_lock
 from agent_memory_host_automation import (
     AMBIGUOUS,
@@ -30,11 +36,13 @@ from agent_memory_host_automation import (
     DEFAULT_AUDIT_LAUNCHAGENT_LABEL,
     LaunchAgentSpec,
     RouteClassification,
+    audit_install_verification_matches,
     classify_launchagent_payload,
     discover_all_audit_launchagents,
     launchagent_bytes,
     launchctl_health,
     load_launchagent_payload,
+    successful_audit_report_freshness,
 )
 from agent_memory_state import (
     ConditionalWriteError,
@@ -47,6 +55,15 @@ from agent_memory_state import (
 
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
+# How long finalize waits for the audit it kickstarts.  It must cover that
+# audit's content pass (180s) plus its install-verification Doctor
+# (agent_memory_audit_autorun.INSTALL_VERIFICATION_DOCTOR_TIMEOUT, 420s) and
+# stay below the outer installer's 900s stage limit.
+DEFAULT_KICKSTART_TIMEOUT = 720.0
+# The audit that just finished, or any other session, can leave SQLite WAL
+# frames behind for a moment.  The side-effect-free readiness check refuses
+# those, so finalize waits this long for the state database to settle before
+# treating the install as unverified.
 LAUNCHAGENT_STATE_RELATIVE = Path("config/audit-launchagent-transactions.jsonl")
 LAUNCHAGENT_TERMINAL_EVENTS = {"completed", "rolled_back", "abandoned"}
 LAUNCHAGENT_STATE_EVENTS = {
@@ -60,10 +77,18 @@ LAUNCHAGENT_CHILD_EVENTS = {
 
 
 class LaunchAgentError(RuntimeError):
-    def __init__(self, reason_code: str, *, stage: str = "launchagent") -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        *,
+        stage: str = "launchagent",
+        failed_checks: tuple[str, ...] = (),
+    ) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
         self.stage = stage
+        # Names only, never values: enough to tell which proof did not hold.
+        self.failed_checks = tuple(failed_checks)
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -255,6 +280,10 @@ def launchagent_transaction_health(
         "journal_path": "",
         "child_status": "missing",
         "journal_events_sha256": "",
+        "fixed_state_sha256": "",
+        "journal_sha256": "",
+        "label": "",
+        "plist_path": "",
         "recovery_required_seen": False,
     }
     if not state_path.exists() and not state_path.is_symlink():
@@ -267,7 +296,8 @@ def launchagent_transaction_health(
             "reason_code": "AUDIT_LAUNCHAGENT_STATE_UNSAFE",
         }
     try:
-        rows = _decode_journal(state_path.read_bytes())
+        state_raw = state_path.read_bytes()
+        rows = _decode_journal(state_raw)
     except (OSError, LaunchAgentError):
         return {
             **base,
@@ -291,7 +321,13 @@ def launchagent_transaction_health(
     journal_path = str(first.get("journal_path", ""))
     label = str(first.get("label", ""))
     plist_path = str(first.get("plist_path", ""))
-    base.update({"transaction_id": transaction_id, "journal_path": journal_path})
+    base.update({
+        "transaction_id": transaction_id,
+        "journal_path": journal_path,
+        "label": label,
+        "plist_path": plist_path,
+        "fixed_state_sha256": sha256_bytes(state_raw),
+    })
     meaningful = [
         row for row in current if row.get("event") != "journal_tail_recovered"
     ]
@@ -335,7 +371,7 @@ def launchagent_transaction_health(
             ),
         }
     try:
-        prepared, child_rows = read_journal(journal)
+        prepared, child_rows, child_raw = _read_journal_with_bytes(journal)
         _validated_prepared_backup(
             prepared,
             journal_path=journal,
@@ -352,6 +388,7 @@ def launchagent_transaction_health(
             "reason_code": "AUDIT_LAUNCHAGENT_JOURNAL_INVALID",
         }
     base["child_status"] = child_status
+    base["journal_sha256"] = sha256_bytes(child_raw)
     base["journal_events_sha256"] = hashlib.sha256(
         json.dumps(
             child_rows,
@@ -384,6 +421,72 @@ def launchagent_transaction_health(
         "healthy": status == "terminal",
         "status": status,
         "reason_code": reason_code,
+    }
+
+
+def deferred_audit_verification_context(
+    spec: LaunchAgentSpec,
+    *,
+    parent_pid: int,
+) -> dict[str, Any] | None:
+    """Attest the exact deferred request for its live canonical audit child.
+
+    This does not make a deferred transaction healthy. It authorizes only a
+    fresh audit/embedded self-check while finalize still owns that transaction.
+    """
+
+    health = launchagent_transaction_health(spec.runtime_root)
+    if (
+        health.get("status") != "deferred"
+        or health.get("child_status") != "deferred"
+        or health.get("reason_code") != "AUDIT_LAUNCHAGENT_TRANSACTION_DEFERRED"
+        or health.get("recovery_required_seen") is not False
+        or health.get("label") != spec.label
+        or health.get("plist_path") != str(spec.plist_path)
+        or not isinstance(parent_pid, int) or isinstance(parent_pid, bool)
+        or parent_pid <= 1
+    ):
+        return None
+    try:
+        journal_path = Path(str(health["journal_path"]))
+        prepared, _, child_raw = _read_journal_with_bytes(journal_path)
+        state_raw, state_existed = safe_bytes(Path(str(health["state_path"])))
+        _prepared_backup(spec, prepared, journal_path=journal_path)
+        current, existed = safe_bytes(spec.plist_path)
+        if (
+            not existed
+            or current != launchagent_bytes(spec)
+            or sha256_bytes(current) != prepared.get("after_sha256")
+            or sha256_bytes(child_raw) != health["journal_sha256"]
+            or not state_existed or not state_raw.endswith(b"\n")
+            or not child_raw.endswith(b"\n")
+            or sha256_bytes(state_raw) != health["fixed_state_sha256"]
+        ):
+            return None
+        inventory = discover_all_audit_launchagents(spec)
+        loaded = current_launchctl_health(spec)
+        if not (
+            inventory.get("healthy") is True
+            and loaded.get("loaded") is True
+            and loaded.get("query_ok") is True
+            and loaded.get("program_exact") is True
+            and loaded.get("arguments_exact") is True
+            and loaded.get("state") == "running"
+            and loaded.get("pid") == parent_pid
+            and isinstance(loaded.get("runs"), int)
+            and not isinstance(loaded.get("runs"), bool)
+            and loaded["runs"] > 0
+            and launchagent_transaction_health(spec.runtime_root) == health
+        ):
+            return None
+    except (OSError, ValueError, LaunchAgentError):
+        return None
+    return {
+        key: health[key]
+        for key in (
+            "state_path", "fixed_state_sha256", "transaction_id", "journal_path",
+            "journal_sha256", "journal_events_sha256", "label", "plist_path",
+        )
     }
 
 
@@ -723,6 +826,13 @@ def _verify_installed_route(
     return classification, inventory
 
 
+def _failed_checks_field(failure: BaseException) -> dict[str, list[str]]:
+    """The names of the proofs that did not hold, when the failure has any."""
+
+    failed = getattr(failure, "failed_checks", ())
+    return {"failed_checks": [str(name) for name in failed]} if failed else {}
+
+
 def _rollback_after_failure(
     *,
     spec: LaunchAgentSpec,
@@ -748,6 +858,7 @@ def _rollback_after_failure(
             {
                 "event": "rolled_back",
                 "reason_code": getattr(failure, "reason_code", type(failure).__name__),
+                **_failed_checks_field(failure),
                 "rollback": rollback,
             },
         )
@@ -758,6 +869,7 @@ def _rollback_after_failure(
                 {
                     "event": "recovery_required",
                     "reason_code": getattr(failure, "reason_code", type(failure).__name__),
+                    **_failed_checks_field(failure),
                     "rollback_error": getattr(
                         rollback_error,
                         "reason_code",
@@ -1010,11 +1122,12 @@ def _decode_journal(raw: bytes) -> list[dict[str, Any]]:
     return rows
 
 
-def read_journal(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _read_journal_with_bytes(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]], bytes]:
     if path.is_symlink() or not path.is_file():
         raise LaunchAgentError("AUDIT_LAUNCHAGENT_JOURNAL_UNSAFE", stage="rollback")
     try:
-        rows = _decode_journal(path.read_bytes())
+        raw = path.read_bytes()
+        rows = _decode_journal(raw)
     except OSError as exc:
         raise LaunchAgentError("AUDIT_LAUNCHAGENT_JOURNAL_INVALID", stage="rollback") from exc
     prepared_rows = [row for row in rows if row.get("event") == "prepared"]
@@ -1025,6 +1138,11 @@ def read_journal(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     ):
         raise LaunchAgentError("AUDIT_LAUNCHAGENT_JOURNAL_INVALID", stage="rollback")
     prepared = prepared_rows[0]
+    return prepared, rows, raw
+
+
+def read_journal(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    prepared, rows, _ = _read_journal_with_bytes(path)
     return prepared, rows
 
 
@@ -1118,6 +1236,110 @@ def _prepared_backup(
     )
 
 
+def _audit_report_path(spec: LaunchAgentSpec) -> Path:
+    configured = load_config().get("audit_report")
+    return expand_path(configured) if isinstance(configured, str) and configured else spec.runtime_root / "reports/latest-audit.json"
+
+
+def _only_the_state_snapshot_is_unavailable() -> bool:
+    """True when readiness fails solely on the immutable state database read.
+
+    The state database is inspected only after the marker, runtime files,
+    config and host hooks have all verified, so a failing ``state`` next to
+    those three passing cannot hide another integrity failure.  A status that
+    recovered between two reads counts too.
+    """
+
+    status = runtime_transition_status(side_effect_free_state=True)
+    if status.get("ready") is True:
+        return True
+
+    def passed(key: str) -> bool:
+        part = status.get(key)
+        return isinstance(part, dict) and part.get("ok") is True
+
+    return (
+        status.get("phase") == "ready"
+        and passed("runtime_integrity")
+        and passed("config_integrity")
+        and passed("host_hook_integrity")
+        and not passed("state")
+    )
+
+
+def _runtime_ready_after_audit() -> tuple[dict[str, Any], str]:
+    """Runtime readiness after the audit, and which state read proved it.
+
+    The immutable snapshot read refuses a database whose WAL holds committed
+    frames.  Those frames stay on disk until some read-write connection closes
+    last: a commit that overlaps the audit's read-only Doctor leaves them
+    there with no process holding the file, so waiting does not clear them.
+    When that is the only thing wrong, check live state through the normal
+    query-only read, the one the audit itself uses for the same reason
+    (``outer_install_binding_env``).  Every other readiness failure is raised
+    at once, and a live read that also fails still fails closed.
+    """
+
+    try:
+        return assert_runtime_ready("audit-autorun", side_effect_free_state=True), "snapshot"
+    except RuntimeTransitionError:
+        if not _only_the_state_snapshot_is_unavailable():
+            raise
+    return assert_runtime_ready("audit-autorun"), "live"
+
+
+def _completed_deferred_audit(
+    spec: LaunchAgentSpec,
+    transaction: dict[str, Any],
+    *,
+    previous_run_id: str,
+) -> dict[str, Any]:
+    """Require an actual new bound audit, not merely an exit-0 skipped job."""
+
+    report = successful_audit_report_freshness(_audit_report_path(spec))
+    try:
+        runtime, state_read = _runtime_ready_after_audit()
+    except RuntimeTransitionError as exc:
+        raise LaunchAgentError(
+            "AUDIT_LAUNCHAGENT_AUDIT_VERIFICATION_FAILED",
+            stage="verify-audit-runtime",
+            failed_checks=("runtime_ready",),
+        ) from exc
+    context = report.get("installation_verification")
+    bound = context if isinstance(context, dict) else {}
+    checks = {
+        "report_healthy": report.get("healthy") is True and report.get("phase") == "complete",
+        "run_id_new": bool(
+            re.fullmatch(r"[0-9a-f]{32}", str(report.get("run_id", "")))
+            and report.get("run_id") != previous_run_id
+        ),
+        "runtime_ready": runtime.get("ready") is True,
+        "context_present": isinstance(context, dict),
+        "context_runtime_identity": (
+            isinstance(context, dict)
+            and bound.get("runtime_identity") == runtime.get("runtime_integrity_sha256")
+        ),
+        "report_runtime_identity": (
+            isinstance(context, dict)
+            and report.get("runtime_identity") == bound.get("runtime_identity")
+        ),
+        "context_transaction_binding": audit_install_verification_matches(transaction, context),
+        "transaction_unchanged": launchagent_transaction_health(spec.runtime_root) == transaction,
+    }
+    failed = tuple(name for name, held in checks.items() if not held)
+    if failed:
+        raise LaunchAgentError(
+            "AUDIT_LAUNCHAGENT_AUDIT_VERIFICATION_FAILED",
+            stage="verify-audit",
+            failed_checks=failed,
+        )
+    return {
+        "run_id": report["run_id"],
+        "runtime_identity": report["runtime_identity"],
+        "state_read": state_read,
+    }
+
+
 def _finalize_install_unlocked(
     spec: LaunchAgentSpec,
     journal_path: Path,
@@ -1135,7 +1357,7 @@ def _finalize_install_unlocked(
         prepared,
         journal_path=journal_path,
     )
-    _assert_launchagent_state_binding(
+    transaction = _assert_launchagent_state_binding(
         spec,
         transaction_id=transaction_id,
         journal_path=journal_path,
@@ -1184,6 +1406,7 @@ def _finalize_install_unlocked(
         }
     if "deferred" not in terminal_events:
         raise LaunchAgentError("AUDIT_LAUNCHAGENT_NOT_DEFERRED", stage="finalize")
+    previous_run_id = str(successful_audit_report_freshness(_audit_report_path(spec)).get("run_id", ""))
     try:
         _bootout_if_loaded(spec)
         _bootstrap(spec)
@@ -1193,6 +1416,7 @@ def _finalize_install_unlocked(
             loaded=loaded,
             require_live=True,
         )
+        audit_evidence = _completed_deferred_audit(spec, transaction, previous_run_id=previous_run_id)
         write_journal(
             journal_path,
             {
@@ -1201,6 +1425,9 @@ def _finalize_install_unlocked(
                 "kickstart": True,
                 "runs": loaded.get("runs"),
                 "last_exit_code": loaded.get("last_exit_code"),
+                "audit_run_id": audit_evidence["run_id"],
+                "runtime_identity": audit_evidence["runtime_identity"],
+                "state_read": audit_evidence["state_read"],
             },
         )
     except BaseException as exc:
@@ -1415,7 +1642,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--backup-dir", default="")
     parser.add_argument("--journal", default="")
     parser.add_argument("--defer-load", action="store_true")
-    parser.add_argument("--kickstart-timeout", type=float, default=180)
+    parser.add_argument("--kickstart-timeout", type=float, default=DEFAULT_KICKSTART_TIMEOUT)
     parser.add_argument("--json", action="store_true")
     return parser.parse_args()
 
@@ -1456,6 +1683,7 @@ def main() -> int:
             "status": "blocked",
             "stage": getattr(exc, "stage", "launchagent"),
             "reason_code": getattr(exc, "reason_code", type(exc).__name__).upper(),
+            **_failed_checks_field(exc),
         }
     print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else f"audit_launchagent={payload['status']}")
     return 0 if payload.get("ok") else 2

@@ -35,6 +35,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 
 try:  # pragma: no cover - exercised by the native POSIX test job.
@@ -65,7 +66,7 @@ MAX_CAPABILITY_BYTES = 32 * 1024
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_HANDOFF_BYTES = 16 * 1024
 HUMAN_ISSUER_ACTOR = "human"
-SUBJECT_ACTORS = {"codex", "claude"}
+SUBJECT_ACTORS = set(agent_hosts.AGENT_HOST_SET)
 SENSITIVE_ACTIONS = {"ADOPT", "MIGRATE_LEGACY_SCOPE"}
 SENSITIVE_OPERATIONS = {"status_transition", "governance_migration"}
 OPERATIONS = {"content_update", *SENSITIVE_OPERATIONS}
@@ -1421,6 +1422,14 @@ def approval_reference(confirmation: ConsumedConfirmation) -> str:
 
 
 def _read_stdin_request() -> dict[str, Any]:
+    try:
+        interactive = bool(sys.stdin is not None and sys.stdin.isatty())
+    except (AttributeError, ValueError, OSError):
+        interactive = False
+    if interactive:
+        # The request is machine JSON on stdin; waiting on a terminal would
+        # hang the caller instead of reporting the missing request.
+        _deny("CONFIRMATION_CAPABILITY_REQUEST_INVALID")
     raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
     if not raw or len(raw) > MAX_REQUEST_BYTES:
         _deny("CONFIRMATION_CAPABILITY_REQUEST_INVALID")

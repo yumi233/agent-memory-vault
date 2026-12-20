@@ -43,10 +43,11 @@ from unittest import mock
 sys.path.insert(0, str(Path.cwd() / "scripts"))
 import agent_memory_write as memory_write
 
+memory_write.ACTOR = "codex"
 request = json.load(sys.stdin)
 concurrent_markdown = request.pop("_concurrent_markdown")
 secondary_markdown = request.pop("_secondary_markdown", "")
-if os.environ.get("AILU_FAIL_CLAIM_RELEASE") == "1":
+if os.environ.get("GATEWAY_TEST_FAIL_CLAIM_RELEASE") == "1":
     def fail_claim_release(*_args, **_kwargs):
         raise OSError("simulated claim projection failure")
     memory_write.memory_claim.complete_claim_paths = fail_claim_release
@@ -89,9 +90,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path.cwd() / "scripts"))
 import agent_memory_write as memory_write
 
-memory_write.ACTOR = "ailu"
-memory_write.CLOSEOUT_SCRIPT = Path(os.environ["AILU_FAKE_CLOSEOUT_SCRIPT"])
-if os.environ.get("AILU_FORCE_KILLPG_PERMISSION_ERROR") == "1":
+memory_write.ACTOR = "codex"
+memory_write.CLOSEOUT_SCRIPT = Path(os.environ["GATEWAY_TEST_FAKE_CLOSEOUT_SCRIPT"])
+if os.environ.get("GATEWAY_TEST_FORCE_KILLPG_PERMISSION_ERROR") == "1":
     def denied_killpg(group_id, sig):
         raise PermissionError("simulated Darwin killpg EPERM")
     memory_write.os.killpg = denied_killpg
@@ -120,6 +121,7 @@ from unittest import mock
 sys.path.insert(0, str(Path.cwd() / "scripts"))
 import agent_memory_write as memory_write
 
+memory_write.ACTOR = "codex"
 request = json.load(sys.stdin)
 skip_validation = bool(request.pop("_skip_validation", False))
 try:
@@ -138,7 +140,7 @@ try:
                 raw_session_id=memory_write._raw_session_id(),
             )
 except memory_write.MemoryWriteError as exc:
-    print(json.dumps({"ok": False, "reason_code": exc.reason_code}))
+    print(json.dumps({"ok": False, "reason_code": exc.reason_code, "message": exc.safe_message}, ensure_ascii=False))
     raise SystemExit(2)
 else:
     print(json.dumps({
@@ -195,7 +197,7 @@ request = json.load(sys.stdin)
 try:
     result = write_intent.validate_closeout(
         str(request["proposal_id"]),
-        actor="ailu",
+        actor="codex",
         raw_session_id=os.environ["AGENT_MEMORY_SESSION_ID"],
         target=str(request["target_relative_path"]),
         mutate=True,
@@ -245,7 +247,7 @@ def toml_string(value: str | Path) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-class AiluWriteSandbox:
+class GatewayWriteSandbox:
     def __init__(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tempdir.name).resolve()
@@ -293,8 +295,8 @@ class AiluWriteSandbox:
         memory_type = "project" if project else "workflow"
         track = memory_type
         project_fields = (
-            "project_id: ailu\n"
-            "app_id: ailu\n"
+            "project_id: studio\n"
+            "app_id: studio\n"
             if project
             else ""
         )
@@ -366,8 +368,8 @@ class AiluWriteSandbox:
 
     def _init_git(self) -> None:
         git(self.git_root, "init", "-q")
-        git(self.git_root, "config", "user.name", "Ailu Write E2E")
-        git(self.git_root, "config", "user.email", "ailu-write@example.invalid")
+        git(self.git_root, "config", "user.name", "Gateway Write E2E")
+        git(self.git_root, "config", "user.email", "gateway-write@example.invalid")
         git(self.git_root, "add", "AgentMemory")
         git(self.git_root, "commit", "-qm", "baseline")
 
@@ -392,7 +394,7 @@ class AiluWriteSandbox:
                     'mode = "enforce"',
                     "writer_protocol_version = 2",
                     "state_schema_required = 4",
-                    'canonical_actors = ["codex", "claude", "ailu"]',
+                    'canonical_actors = ["codex", "claude", "antigravity"]',
                     "path_fencing = true",
                     "claims_are_projection = true",
                     "full_vault = true",
@@ -536,7 +538,7 @@ class AiluWriteSandbox:
                 "-S",
                 str(memoryctl),
                 "--actor",
-                "ailu",
+                "codex",
                 "write",
                 action,
                 "--json",
@@ -629,7 +631,9 @@ class AiluWriteSandbox:
                 sys.executable,
                 str(SCRIPTS / "agent_memory_closeout.py"),
                 "--actor",
-                "ailu",
+                "codex",
+                "--session-id",
+                session,
                 "--claimed-only",
                 "--commit",
                 "--json",
@@ -661,9 +665,9 @@ class AiluWriteSandbox:
         )
 
 
-class AiluMemoryWriteTests(unittest.TestCase):
+class GatewayMemoryWriteTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.box = AiluWriteSandbox()
+        self.box = GatewayWriteSandbox()
 
     def tearDown(self) -> None:
         self.box.close()
@@ -678,9 +682,9 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": f"conversation:{token}",
-            "current_project": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "current_project": "studio",
+            "app_id": "studio",
+            "project_id": "studio",
         }
 
     def bind_read_token(
@@ -693,7 +697,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         read_request: dict[str, object] = {
             "schema_version": 2,
             "target_relative_path": target,
-            "app_id": request.get("app_id", "ailu"),
+            "app_id": request.get("app_id", "studio"),
         }
         if request.get("project_id"):
             read_request["project_id"] = request["project_id"]
@@ -735,9 +739,9 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": f"conversation:{marker}",
-            "current_project": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "current_project": "studio",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         self.bind_read_token(request, session=session)
         prepared_process, prepared = self.box.write("prepare", request, session=session)
@@ -823,7 +827,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
             apply_request["_secondary_markdown"] = secondary_markdown
         environment = self.box.env(session)
         if fail_claim_release:
-            environment["AILU_FAIL_CLAIM_RELEASE"] = "1"
+            environment["GATEWAY_TEST_FAIL_CLAIM_RELEASE"] = "1"
         completed = run(
             [sys.executable, "-c", RACED_APPLY_HELPER],
             cwd=REPO_ROOT,
@@ -905,7 +909,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
             env=self.box.base_env,
         )
         self.assertEqual(published.returncode, 0, published.stderr + published.stdout)
-        session = "ailu-installed-runtime"
+        session = "gateway-installed-runtime"
         token = "installedruntimewrite94731"
         target_rel = "项目/InstalledRuntimeWrite.md"
         request = self.prepare_request(token, target_rel)
@@ -952,40 +956,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
         )
         self.assertEqual(git(self.box.git_root, "status", "--porcelain"), "")
 
-    def test_wrapper_rejects_session_equals_before_starting_write_child(self) -> None:
-        private_marker = "argv-session-private-marker-94731"
-        completed = run(
-            [
-                sys.executable,
-                "-I",
-                "-S",
-                str(MEMORYCTL),
-                "--actor",
-                "ailu",
-                "write",
-                "read-target",
-                "--json",
-                f"--session-id={private_marker}",
-            ],
-            cwd=REPO_ROOT,
-            env=self.box.base_env,
-            input_text=json.dumps(
-                {
-                    "schema_version": 2,
-                    "target_relative_path": "项目/Existing.md",
-                    "app_id": "ailu",
-                    "project_id": "ailu",
-                }
-            ),
-        )
-
-        self.assertEqual(completed.returncode, 2)
-        self.assertEqual(completed.stdout, "")
-        self.assertNotIn(private_marker, completed.stderr)
-        self.assertIn("environment only", completed.stderr)
-
     def test_read_target_returns_exact_content_without_touching_runtime_state(self) -> None:
-        session = "ailu-read-session"
+        session = "gateway-read-session"
         existing = self.box.vault / "项目" / "Existing.md"
         expected_bytes = existing.read_bytes()
         expected = expected_bytes.decode("utf-8")
@@ -996,8 +968,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
             {
                 "schema_version": 2,
                 "target_relative_path": "项目/Existing.md",
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -1006,8 +978,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
             {
                 "schema_version": 2,
                 "target_relative_path": "项目/NewMemory.md",
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -1029,7 +1001,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertFalse((self.box.runtime / "locks" / "memory-write.lock").exists())
 
     def test_read_target_blocks_unsafe_invalid_and_oversized_content(self) -> None:
-        session = "ailu-read-safety"
+        session = "gateway-read-safety"
         invalid = self.box.vault / "项目" / "Invalid.md"
         invalid.write_bytes(b"# invalid\n\xff\n")
         oversized = self.box.vault / "项目" / "Oversized.md"
@@ -1040,8 +1012,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
             {
                 "schema_version": 2,
                 "target_relative_path": "../outside.md",
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -1050,8 +1022,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
             {
                 "schema_version": 2,
                 "target_relative_path": "项目/Invalid.md",
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -1060,8 +1032,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
             {
                 "schema_version": 2,
                 "target_relative_path": "项目/Oversized.md",
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -1075,9 +1047,9 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertNotIn("invalid", invalid_process.stdout.casefold())
 
     def test_prepare_is_read_only_and_apply_commits_exact_confirmed_proposal(self) -> None:
-        session = "ailu-session-one"
+        session = "gateway-session-one"
         token = "newwritebody94731"
-        target_rel = "项目/AiluWrite.md"
+        target_rel = "项目/GatewayWrite.md"
         target = self.box.vault / target_rel
         request = self.prepare_request(token, target_rel)
         self.bind_read_token(request, session=session)
@@ -1096,7 +1068,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 (proposal_id,),
             ).fetchone()
         self.assertEqual(intent[0], "")
-        self.assertEqual(intent[1:4], (1, "ADD", "ailu"))
+        self.assertEqual(intent[1:4], (1, "ADD", "codex"))
         self.assertEqual(intent[4], hashlib.sha256(session.encode()).hexdigest()[:16])
         self.assertEqual(intent[5], "user")
         for state_path in self.box.runtime.glob("state.sqlite*"):
@@ -1136,7 +1108,144 @@ class AiluMemoryWriteTests(unittest.TestCase):
             hashlib.sha256(b"conversation:turn-1").hexdigest(),
         )
 
-    def test_two_sessions_recover_exact_committed_proposals_without_absorbing_ailu_state(self) -> None:
+    def test_second_write_is_refused_while_another_sessions_file_is_unclosed(self) -> None:
+        """Two unclosed files from two sessions refuse each other's closeout.
+
+        2026-11-29 20:27: both sessions wrote before either closed out, each
+        closeout rejected the other's uncommitted file, and neither proposal
+        could be cancelled.  The second write must not land until the first
+        file is closed.
+        """
+
+        sessions = ("unclosed-peer-a", "unclosed-peer-b")
+        targets = ("项目/UnclosedPeerA.md", "项目/UnclosedPeerB.md")
+        items: list[tuple[str, dict[str, object]]] = []
+        for session, target_rel, token in zip(
+            sessions, targets, ("unclosedpeera77120", "unclosedpeerb77120"), strict=True,
+        ):
+            request = self.prepare_request(token, target_rel)
+            self.bind_read_token(request, session=session)
+            prepared_process, prepared = self.box.write("prepare", request, session=session)
+            self.assertEqual(prepared_process.returncode, 0, prepared_process.stderr + prepared_process.stdout)
+            items.append((session, {
+                "schema_version": 2,
+                "proposal_id": prepared["proposal_id"],
+                "fencing_token": prepared["fencing_token"],
+                "target_relative_path": target_rel,
+                "proposal_markdown": request["proposal_markdown"],
+                "proposal_raw_sha256": prepared["proposal_raw_sha256"],
+                "proposal_canonical_sha256": prepared["proposal_canonical_sha256"],
+                "confirmed_by": "user",
+                "confirmation_reference": f"conversation:{token}",
+            }))
+        target_b = self.box.vault / targets[1]
+        before_b = target_b.read_bytes() if target_b.exists() else None
+
+        first_process, _ = self.box.apply_locked_only(items[0][1], session=sessions[0])
+        self.assertEqual(first_process.returncode, 0, first_process.stderr + first_process.stdout)
+        refused_process, refused = self.box.apply_locked_only(items[1][1], session=sessions[1])
+        self.assertNotEqual(refused_process.returncode, 0)
+        self.assertEqual(refused["reason_code"], "OTHER_SESSION_CLOSEOUT_PENDING")
+        # The refusal names the blocking file so the user knows whom to wait for.
+        self.assertIn(targets[0], refused["message"])
+        self.assertIn("分钟", refused["message"])
+        self.assertEqual(target_b.read_bytes() if target_b.exists() else None, before_b)
+
+        with contextlib.closing(sqlite3.connect(self.box.state_db)) as conn:
+            refused_receipt = conn.execute(
+                "SELECT outcome, detail_code FROM memory_write_receipts WHERE intent_id=?",
+                (str(items[1][1]["proposal_id"]),),
+            ).fetchone()
+        self.assertEqual(tuple(refused_receipt), ("failed", "PEER_CLOSEOUT_PENDING"))
+
+        closed_process, closed = self.box.write("apply", items[0][1], session=sessions[0])
+        self.assertEqual(closed_process.returncode, 0, closed_process.stderr + closed_process.stdout)
+        self.assertEqual(closed["status"], "applied")
+        # The refused proposal is closed and its claim released, so the
+        # session simply re-runs the whole write.
+        retry_request = self.prepare_request("unclosedpeerb77120", targets[1])
+        self.bind_read_token(retry_request, session=sessions[1])
+        retry_process, retry = self.box.write("prepare", retry_request, session=sessions[1])
+        self.assertEqual(retry_process.returncode, 0, retry_process.stderr + retry_process.stdout)
+        second_process, second = self.box.write("apply", {
+            **items[1][1],
+            "proposal_id": retry["proposal_id"],
+            "fencing_token": retry["fencing_token"],
+            "proposal_markdown": retry_request["proposal_markdown"],
+            "proposal_raw_sha256": retry["proposal_raw_sha256"],
+            "proposal_canonical_sha256": retry["proposal_canonical_sha256"],
+        }, session=sessions[1])
+        self.assertEqual(second_process.returncode, 0, second_process.stderr + second_process.stdout)
+        self.assertEqual(second["status"], "applied")
+
+    def test_expired_peer_committed_by_backup_does_not_block_closeout(self) -> None:
+        """2026-11-29: one expired, backup-committed write froze every closeout.
+
+        Session B's proposal is written, validated, and committed by an external
+        backup, then its lease expires before it closes out.  Session A must
+        still complete; B's write keeps waiting for a maintenance recovery.
+        """
+
+        sessions = ("expired-peer-a", "expired-peer-b")
+        targets = ("项目/ExpiredPeerA.md", "项目/ExpiredPeerB.md")
+        items: list[tuple[str, dict[str, object], dict[str, object]]] = []
+        initial_head = git(self.box.git_root, "rev-parse", "HEAD")
+        for session, target_rel, token in zip(
+            sessions, targets, ("expiredpeera58213", "expiredpeerb58213"), strict=True,
+        ):
+            request = self.prepare_request(token, target_rel)
+            self.bind_read_token(request, session=session)
+            prepared_process, prepared = self.box.write("prepare", request, session=session)
+            self.assertEqual(prepared_process.returncode, 0, prepared_process.stderr + prepared_process.stdout)
+            apply_request = {
+                "schema_version": 2,
+                "proposal_id": prepared["proposal_id"],
+                "fencing_token": prepared["fencing_token"],
+                "target_relative_path": target_rel,
+                "proposal_markdown": request["proposal_markdown"],
+                "proposal_raw_sha256": prepared["proposal_raw_sha256"],
+                "proposal_canonical_sha256": prepared["proposal_canonical_sha256"],
+                "confirmed_by": "user",
+                "confirmation_reference": f"conversation:{token}",
+            }
+            locked_process, locked = self.box.apply_locked_only(apply_request, session=session)
+            self.assertEqual(locked_process.returncode, 0, locked_process.stderr + locked_process.stdout)
+            # A write lands only once no other session's file is uncommitted,
+            # so the backup commits each file before the next one is written.
+            git(self.box.git_root, "add", f"AgentMemory/{target_rel}")
+            git(self.box.git_root, "commit", "-qm", f"external backup {token}")
+            items.append((session, apply_request, prepared))
+
+        closeout_log = self.box.runtime / "logs" / "closeout.jsonl"
+        closeout_log.parent.mkdir(parents=True, exist_ok=True)
+        closeout_log.write_text(
+            json.dumps({"status": "ok", "git_observed_through": initial_head, "git_head_after": initial_head}) + "\n",
+            encoding="utf-8",
+        )
+        validations = [self.box.validate_intent_only(item[1], session=item[0]) for item in items]
+        self.assertTrue(all(validation["ok"] for validation in validations))
+
+        peer_intent = str(items[1][2]["proposal_id"])
+        with contextlib.closing(sqlite3.connect(self.box.state_db)) as conn, conn:
+            conn.execute(
+                "UPDATE memory_write_intents SET expires_at=? WHERE intent_id=?",
+                ("2026-01-01T00:00:00+00:00", peer_intent),
+            )
+
+        applied_process, applied = self.box.write("apply", items[0][1], session=sessions[0])
+        self.assertEqual(applied_process.returncode, 0, applied_process.stderr + applied_process.stdout)
+        self.assertEqual(applied["status"], "applied")
+        last = json.loads(closeout_log.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertTrue(any("deferred 1 exact committed file" in item for item in last["info"]), last)
+        with contextlib.closing(sqlite3.connect(self.box.state_db)) as conn:
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT receipt_id FROM memory_write_receipts WHERE intent_id=?",
+                    (peer_intent,),
+                ).fetchone()
+            )
+
+    def test_two_sessions_recover_exact_committed_proposals_without_absorbing_app_state(self) -> None:
         """Committed-clean validated peers must not deadlock claimed-only recovery.
 
         The semantic worker is represented by a private executable that records
@@ -1173,13 +1282,24 @@ class AiluMemoryWriteTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        sessions = ("ailu-recovery-a", "ailu-recovery-b")
+        sessions = ("gateway-recovery-a", "gateway-recovery-b")
         targets = ("项目/CommittedA.md", "项目/CommittedB.md")
         prepared_items: list[tuple[str, str, dict[str, object], dict[str, object]]] = []
-        for session, target_rel, token in zip(
+        initial_head = git(self.box.git_root, "rev-parse", "HEAD")
+        app_state = self.box.git_root / ".studio" / "conversation-writer.json"
+        obsidian_state = self.box.git_root / ".obsidian" / "workspace.json"
+        app_state.parent.mkdir(parents=True)
+        obsidian_state.parent.mkdir(parents=True)
+        app_state.write_text('{"version":1}\n', encoding="utf-8")
+        obsidian_state.write_text('{"layout":1}\n', encoding="utf-8")
+        backup_extras = (".studio/conversation-writer.json", ".obsidian/workspace.json")
+        proposal_commits: list[str] = []
+        before_bytes: list[bytes] = []
+        for session, target_rel, token, backup_extra in zip(
             sessions,
             targets,
             ("committedrecoverya94731", "committedrecoveryb94731"),
+            backup_extras,
             strict=True,
         ):
             request = self.prepare_request(token, target_rel)
@@ -1219,8 +1339,13 @@ class AiluMemoryWriteTests(unittest.TestCase):
             self.assertTrue(locked["closeout_required"])
             self.assertFalse(locked["proposal_already_written"])
             prepared_items.append((session, target_rel, apply_request, prepared))
+            # A write lands only once no other session's file is uncommitted,
+            # so the external backup commits each file before the next write.
+            before_bytes.append((self.box.vault / target_rel).read_bytes())
+            git(self.box.git_root, "add", f"AgentMemory/{target_rel}", backup_extra)
+            git(self.box.git_root, "commit", "-qm", f"external backup {session[-1]}")
+            proposal_commits.append(git(self.box.git_root, "rev-parse", "HEAD"))
 
-        initial_head = git(self.box.git_root, "rev-parse", "HEAD")
         closeout_log = self.box.runtime / "logs" / "closeout.jsonl"
         closeout_log.parent.mkdir(parents=True, exist_ok=True)
         closeout_log.write_text(
@@ -1235,33 +1360,10 @@ class AiluMemoryWriteTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        ailu_state = self.box.git_root / ".ailu" / "conversation-writer.json"
-        obsidian_state = self.box.git_root / ".obsidian" / "workspace.json"
-        ailu_state.parent.mkdir(parents=True)
-        obsidian_state.parent.mkdir(parents=True)
-        ailu_state.write_text('{"version":1}\n', encoding="utf-8")
-        obsidian_state.write_text('{"layout":1}\n', encoding="utf-8")
-
         target_a = self.box.vault / targets[0]
         target_b = self.box.vault / targets[1]
-        before_a = target_a.read_bytes()
-        before_b = target_b.read_bytes()
-        git(
-            self.box.git_root,
-            "add",
-            f"AgentMemory/{targets[0]}",
-            ".ailu/conversation-writer.json",
-        )
-        git(self.box.git_root, "commit", "-qm", "external backup a")
-        proposal_commit_a = git(self.box.git_root, "rev-parse", "HEAD")
-        git(
-            self.box.git_root,
-            "add",
-            f"AgentMemory/{targets[1]}",
-            ".obsidian/workspace.json",
-        )
-        git(self.box.git_root, "commit", "-qm", "external backup b")
-        proposal_commit_b = git(self.box.git_root, "rev-parse", "HEAD")
+        before_a, before_b = before_bytes
+        proposal_commit_a, proposal_commit_b = proposal_commits
         validations = [
             self.box.validate_intent_only(item[2], session=item[0])
             for item in prepared_items
@@ -1342,8 +1444,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
                     "2026-08-25T00:00:00+00:00",
                 ),
             )
-        ailu_state.write_text('{"version":2,"dirty":true}\n', encoding="utf-8")
-        dirty_ailu = ailu_state.read_bytes()
+        app_state.write_text('{"version":2,"dirty":true}\n', encoding="utf-8")
+        dirty_app_state = app_state.read_bytes()
         stat_a = target_a.stat()
         stat_b = target_b.stat()
 
@@ -1366,7 +1468,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(target_a.stat().st_mtime_ns, stat_a.st_mtime_ns)
         self.assertEqual(target_b.stat().st_ino, stat_b.st_ino)
         self.assertEqual(target_b.stat().st_mtime_ns, stat_b.st_mtime_ns)
-        self.assertEqual(ailu_state.read_bytes(), dirty_ailu)
+        self.assertEqual(app_state.read_bytes(), dirty_app_state)
         self.assertEqual(
             git(
                 self.box.git_root,
@@ -1374,7 +1476,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 "--cached",
                 "--name-only",
                 "--",
-                ".ailu/conversation-writer.json",
+                ".studio/conversation-writer.json",
             ),
             "",
         )
@@ -1447,7 +1549,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertIn(str(target_a), routed_calls_after_first[0])
         self.assertNotIn(str(target_b), routed_calls_after_first[0])
         self.assertFalse(
-            any(".ailu" in value for value in routed_calls_after_first[0])
+            any(".studio" in value for value in routed_calls_after_first[0])
         )
 
         second_process, second = self.box.write(
@@ -1465,7 +1567,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(second["git_commit"], proposal_commit_b)
         self.assertEqual(target_a.read_bytes(), before_a)
         self.assertEqual(target_b.read_bytes(), before_b)
-        self.assertEqual(ailu_state.read_bytes(), dirty_ailu)
+        self.assertEqual(app_state.read_bytes(), dirty_app_state)
         routes = [
             json.loads(line)
             for line in zvec_marker.read_text(encoding="utf-8").splitlines()
@@ -1473,7 +1575,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         routed_calls = [route for route in routes if "--changed-file" in route]
         self.assertEqual(len(routed_calls), 2)
         self.assertIn(str(target_b), routed_calls[1])
-        self.assertFalse(any(".ailu" in value for route in routes for value in route))
+        self.assertFalse(any(".studio" in value for route in routes for value in route))
 
         with contextlib.closing(sqlite3.connect(self.box.state_db)) as conn:
             receipts = conn.execute(
@@ -1491,7 +1593,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual({row[1] for row in receipts}, {"completed"})
         self.assertEqual({row[2] for row in receipts}, {proposal_commit_a, proposal_commit_b})
         self.assertEqual(remaining_claims, 0)
-        self.assertIn(".ailu/conversation-writer.json", git(self.box.git_root, "status", "--porcelain"))
+        self.assertIn(".studio/conversation-writer.json", git(self.box.git_root, "status", "--porcelain"))
         commit_before = git(self.box.git_root, "rev-parse", "HEAD")
         repeated_process, repeated = self.box.write(
             "apply",
@@ -1507,10 +1609,13 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(git(self.box.git_root, "rev-parse", "HEAD"), commit_before)
 
     def test_empty_observation_baseline_is_held_by_unseen_foreign_active_claim(self) -> None:
-        sessions = ("ailu-empty-baseline-a", "ailu-empty-baseline-b")
+        sessions = ("gateway-empty-baseline-a", "gateway-empty-baseline-b")
         targets = ("项目/EmptyBaselineA.md", "项目/EmptyBaselineB.md")
-        items = [
-            (
+        items = []
+        # A write lands only once no other session's file is uncommitted, so
+        # the external backup commits each file before the next one is written.
+        for index, (session, target) in enumerate(zip(sessions, targets, strict=True), start=1):
+            items.append((
                 session,
                 target,
                 *self.prepare_locked_add(
@@ -1518,13 +1623,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                     target_rel=target,
                     token=f"emptybaseline{index}94731",
                 ),
-            )
-            for index, (session, target) in enumerate(
-                zip(sessions, targets, strict=True),
-                start=1,
-            )
-        ]
-        for index, (_, target, _, _) in enumerate(items, start=1):
+            ))
             git(self.box.git_root, "add", f"AgentMemory/{target}")
             git(self.box.git_root, "commit", "-qm", f"external empty baseline {index}")
         for session, _, apply_request, _ in items:
@@ -1564,7 +1663,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(second_claim, 1)
 
     def test_validated_then_external_commit_allows_unrelated_descendant(self) -> None:
-        session = "ailu-validated-before-commit"
+        session = "gateway-validated-before-commit"
         target_rel = "项目/ValidatedBeforeCommit.md"
         apply_request, prepared = self.prepare_locked_add(
             session=session,
@@ -1605,7 +1704,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(row, (1, proposal_commit, "completed"))
 
     def test_prevalidation_raw_variant_in_full_history_blocks_exact_retry(self) -> None:
-        session = "ailu-prevalidation-raw-history"
+        session = "gateway-prevalidation-raw-history"
         target_rel = "项目/PrevalidationRawHistory.md"
         apply_request, prepared = self.prepare_locked_add(
             session=session,
@@ -1659,7 +1758,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         )
         for label, commit_before_validation in cases:
             with self.subTest(label=label):
-                session = f"ailu-format-only-{label}"
+                session = f"gateway-format-only-{label}"
                 target_rel = f"项目/FormatOnly{label.title()}.md"
                 apply_request, prepared = self.prepare_locked_add(
                     session=session,
@@ -1709,7 +1808,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                     )
 
     def test_intermediate_non_regular_git_mode_blocks_validated_recovery(self) -> None:
-        session = "ailu-mode-drift"
+        session = "gateway-mode-drift"
         target_rel = "项目/ModeDrift.md"
         apply_request, prepared = self.prepare_locked_add(
             session=session,
@@ -1745,7 +1844,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX execute bits are not available")
     def test_non_early_executable_markdown_fails_without_commit_or_receipt(self) -> None:
-        session = "ailu-executable-markdown"
+        session = "gateway-executable-markdown"
         target_rel = "项目/ExecutableMarkdown.md"
         apply_request, prepared = self.prepare_locked_add(
             session=session,
@@ -1789,7 +1888,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(active_claim, 1)
 
     def test_validated_head_on_sibling_branch_fails_closed_with_exact_live_bytes(self) -> None:
-        session = "ailu-diverged-history"
+        session = "gateway-diverged-history"
         target_rel = "项目/DivergedHistory.md"
         initial_head = git(self.box.git_root, "rev-parse", "HEAD")
         apply_request, prepared = self.prepare_locked_add(
@@ -1828,7 +1927,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(receipts, 0)
 
     def test_hash_or_session_mismatch_cannot_write_and_cancel_is_terminal(self) -> None:
-        session = "ailu-session-two"
+        session = "gateway-session-two"
         target_rel = "项目/CancelMe.md"
         request = self.prepare_request("cancelprobe94731", target_rel)
         self.bind_read_token(request, session=session)
@@ -1857,7 +1956,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 "proposal_id": prepared["proposal_id"],
                 "fencing_token": prepared["fencing_token"],
             },
-            session="another-ailu-session",
+            session="another-gateway-session",
         )
         self.assertEqual(wrong_session_process.returncode, 2)
         self.assertEqual(wrong_session["reason_code"], "INTENT_SESSION_MISMATCH")
@@ -1886,7 +1985,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertFalse((self.box.vault / target_rel).exists())
 
     def test_cancel_cannot_abandon_content_after_apply_has_started(self) -> None:
-        session = "ailu-apply-recovery"
+        session = "gateway-apply-recovery"
         target_rel = "项目/Recovery.md"
         request = self.prepare_request("applyrecovery94731", target_rel)
         self.bind_read_token(request, session=session)
@@ -1935,7 +2034,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(git(self.box.git_root, "status", "--porcelain"), "")
 
     def test_update_uses_recommended_target_and_never_overwrites_a_changed_base(self) -> None:
-        session = "ailu-session-update"
+        session = "gateway-session-update"
         target_rel = "项目/Existing.md"
         target = self.box.vault / target_rel
         proposal = self.box._memory_text(
@@ -1951,10 +2050,10 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": "conversation:update-probe",
-            "current_project": "ailu",
+            "current_project": "studio",
             "target_relative_path": target_rel,
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         self.bind_read_token(request, session=session)
 
@@ -1987,8 +2086,47 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), changed_base)
         self.assertNotEqual(target.read_text(encoding="utf-8"), proposal)
 
+    def test_low_similarity_summary_updates_existing_target_through_gateway(self) -> None:
+        session = "low-similarity-update"
+        target_rel = "项目/Existing.md"
+        target = self.box.vault / target_rel
+        original = target.read_text(encoding="utf-8")
+        proposal = original + "\nA user-requested durable revision.\n"
+        request = {
+            "schema_version": 2,
+            "summary": "noopprobe94731 " + " ".join(f"revision{i}" for i in range(40)),
+            "proposal_markdown": proposal,
+            "target_relative_path": target_rel,
+            "source_class": "user_direct",
+            "knowledge_kind": "rule",
+            "asserted_by": "user",
+            "evidence_ref": "conversation:low-similarity-update",
+            "app_id": "studio",
+            "project_id": "studio",
+        }
+        self.bind_read_token(request, session=session)
+        process, prepared = self.box.write("prepare", request, session=session)
+        self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
+        self.assertEqual(prepared["recommended_action"], "UPDATE", prepared)
+        self.assertEqual(target.read_text(encoding="utf-8"), original)
+        process, applied = self.box.write("apply", {
+            "schema_version": 2,
+            "proposal_id": prepared["proposal_id"],
+            "fencing_token": prepared["fencing_token"],
+            "target_relative_path": target_rel,
+            "proposal_markdown": proposal,
+            "proposal_raw_sha256": prepared["proposal_raw_sha256"],
+            "proposal_canonical_sha256": prepared["proposal_canonical_sha256"],
+            "confirmed_by": "user",
+            "confirmation_reference": "conversation:low-similarity-update-confirmed",
+        }, session=session)
+        self.assertEqual(process.returncode, 0, process.stderr + process.stdout)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(target.read_text(encoding="utf-8"), proposal)
+        self.assertEqual(git(self.box.git_root, "status", "--porcelain"), "")
+
     def test_noop_merge_and_source_block_never_create_writable_proposals(self) -> None:
-        session = "ailu-session-three"
+        session = "gateway-session-three"
         existing_text = (self.box.vault / "项目" / "Existing.md").read_text(encoding="utf-8")
         base_request = {
             "schema_version": 2,
@@ -1999,9 +2137,9 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": "conversation:noop",
-            "current_project": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "current_project": "studio",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         self.bind_read_token(base_request, session=session)
         noop_process, noop = self.box.write("prepare", base_request, session=session)
@@ -2035,28 +2173,28 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(git(self.box.git_root, "status", "--porcelain"), "")
 
     def test_scope_guard_blocks_missing_app_other_app_project_agent_and_secret(self) -> None:
-        session = "ailu-scope-guard"
+        session = "gateway-scope-guard"
         marker = "private-scope-marker-94731"
         other_app = self.box.vault / "项目" / "OtherApp.md"
         other_app.write_text(
             self.box._memory_text("Other app", marker, project=True).replace(
-                "app_id: ailu",
+                "app_id: studio",
                 "app_id: other-app",
             ),
             encoding="utf-8",
         )
-        codex_only = self.box.vault / "项目" / "CodexOnly.md"
-        codex_only.write_text(
-            self.box._memory_text("Codex only", marker, project=True).replace(
+        claude_only = self.box.vault / "项目" / "ClaudeOnly.md"
+        claude_only.write_text(
+            self.box._memory_text("Claude only", marker, project=True).replace(
                 "agent_scope: shared",
-                "agent_scope: codex",
+                "agent_scope: claude",
             ),
             encoding="utf-8",
         )
         other_project = self.box.vault / "项目" / "OtherProject.md"
         other_project.write_text(
             self.box._memory_text("Other project", marker, project=True).replace(
-                "project_id: ailu",
+                "project_id: studio",
                 "project_id: other-project",
             ),
             encoding="utf-8",
@@ -2074,17 +2212,17 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 {
                     "schema_version": 2,
                     "target_relative_path": "项目/OtherApp.md",
-                    "app_id": "ailu",
-                    "project_id": "ailu",
+                    "app_id": "studio",
+                    "project_id": "studio",
                 },
                 "APP_ID_MISMATCH",
             ),
             (
                 {
                     "schema_version": 2,
-                    "target_relative_path": "项目/CodexOnly.md",
-                    "app_id": "ailu",
-                    "project_id": "ailu",
+                    "target_relative_path": "项目/ClaudeOnly.md",
+                    "app_id": "studio",
+                    "project_id": "studio",
                 },
                 "AGENT_SCOPE_MISMATCH",
             ),
@@ -2092,8 +2230,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 {
                     "schema_version": 2,
                     "target_relative_path": "项目/OtherProject.md",
-                    "app_id": "ailu",
-                    "project_id": "ailu",
+                    "app_id": "studio",
+                    "project_id": "studio",
                 },
                 "PROJECT_SCOPE_MISMATCH",
             ),
@@ -2101,18 +2239,10 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 {
                     "schema_version": 2,
                     "target_relative_path": "项目/SecretTarget.md",
-                    "app_id": "ailu",
-                    "project_id": "ailu",
+                    "app_id": "studio",
+                    "project_id": "studio",
                 },
                 "SECRET_MATERIAL",
-            ),
-            (
-                {
-                    "schema_version": 2,
-                    "target_relative_path": "项目/Existing.md",
-                    "app_id": "ailu",
-                },
-                "PROJECT_ID_REQUIRED",
             ),
         )
         for request, reason in cases:
@@ -2124,7 +2254,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 self.assertNotIn(secret_value, process.stdout)
 
     def test_prepare_requires_fresh_read_token_and_explicit_shared_frontmatter(self) -> None:
-        session = "ailu-required-read-token"
+        session = "gateway-required-read-token"
         target_rel = "项目/TokenRequired.md"
         request = self.prepare_request("tokenrequired94731", target_rel)
 
@@ -2133,9 +2263,11 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(missing["reason_code"], "READ_TOKEN_REQUIRED")
 
         self.bind_read_token(request, session=session)
+        # A host may write shared memory or its own scope, never another
+        # host's private scope.
         request["proposal_markdown"] = str(request["proposal_markdown"]).replace(
             "agent_scope: shared",
-            "agent_scope: codex",
+            "agent_scope: claude",
         )
         scoped_process, scoped = self.box.write("prepare", request, session=session)
         self.assertEqual(scoped_process.returncode, 2)
@@ -2152,13 +2284,13 @@ class AiluMemoryWriteTests(unittest.TestCase):
         scope = {
             "schema_version": 2,
             "target_relative_path": target_rel,
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         a_read_process, a_read = self.box.write(
             "read-target",
             scope,
-            session="ailu-reader-a",
+            session="gateway-reader-a",
         )
         self.assertEqual(a_read_process.returncode, 0, a_read_process.stderr + a_read_process.stdout)
 
@@ -2175,15 +2307,15 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": "conversation:writer-b",
-            "current_project": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "current_project": "studio",
+            "app_id": "studio",
+            "project_id": "studio",
         }
-        self.bind_read_token(b_request, session="ailu-writer-b")
+        self.bind_read_token(b_request, session="gateway-writer-b")
         prepared_process, prepared = self.box.write(
             "prepare",
             b_request,
-            session="ailu-writer-b",
+            session="gateway-writer-b",
         )
         self.assertEqual(prepared_process.returncode, 0, prepared_process.stderr + prepared_process.stdout)
         apply_request = {
@@ -2197,7 +2329,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "confirmed_by": "user",
             "confirmation_reference": "conversation:writer-b-confirmed",
         }
-        applied_process, _ = self.box.write("apply", apply_request, session="ailu-writer-b")
+        applied_process, _ = self.box.write("apply", apply_request, session="gateway-writer-b")
         self.assertEqual(applied_process.returncode, 0, applied_process.stderr + applied_process.stdout)
         b_content = target.read_text(encoding="utf-8")
 
@@ -2214,7 +2346,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
                 "evidence_ref": "conversation:reader-a",
             }
         )
-        stale_process, stale = self.box.write("prepare", a_request, session="ailu-reader-a")
+        stale_process, stale = self.box.write("prepare", a_request, session="gateway-reader-a")
         self.assertEqual(stale_process.returncode, 2)
         self.assertEqual(stale["reason_code"], "STALE_READ_TOKEN")
         self.assertEqual(target.read_text(encoding="utf-8"), b_content)
@@ -2224,8 +2356,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
         scope = {
             "schema_version": 2,
             "target_relative_path": target_rel,
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         a_read_process, a_read = self.box.write("read-target", scope, session="add-reader-a")
         self.assertEqual(a_read_process.returncode, 0, a_read_process.stderr + a_read_process.stdout)
@@ -2261,7 +2393,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual((self.box.vault / target_rel).read_text(encoding="utf-8"), b_content)
 
     def test_atomic_update_cas_restores_uncommitted_edit_created_after_precheck(self) -> None:
-        session = "ailu-atomic-cas-race"
+        session = "gateway-atomic-cas-race"
         target_rel, request, prepared = self.prepare_existing_update(
             session=session,
             marker="atomiccas94731",
@@ -2300,7 +2432,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(active_claims, 0)
 
     def test_atomic_cas_receipt_survives_claim_projection_failure_and_replay(self) -> None:
-        session = "ailu-atomic-cas-claim-failure"
+        session = "gateway-atomic-cas-claim-failure"
         target_rel, request, prepared = self.prepare_existing_update(
             session=session,
             marker="atomiccasclaimfailure94731",
@@ -2342,7 +2474,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(target.read_text(encoding="utf-8"), concurrent)
 
     def test_secondary_update_race_preserves_both_displaced_versions(self) -> None:
-        session = "ailu-atomic-cas-secondary-race"
+        session = "gateway-atomic-cas-secondary-race"
         target_rel, request, prepared = self.prepare_existing_update(
             session=session,
             marker="secondarycas94731",
@@ -2376,8 +2508,8 @@ class AiluMemoryWriteTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX process-group semantics are validated on macOS/Linux")
     def test_closeout_timeout_kills_grandchild_before_next_writer_operation(self) -> None:
-        first_session = "ailu-timeout-first"
-        second_session = "ailu-timeout-second"
+        first_session = "gateway-timeout-first"
+        second_session = "gateway-timeout-second"
         first_target = "项目/TimeoutFirst.md"
         second_target = "项目/TimeoutSecond.md"
         first_request = self.prepare_request("timeoutfirst94731", first_target)
@@ -2412,17 +2544,17 @@ class AiluMemoryWriteTests(unittest.TestCase):
         fake_python.write_text(
             "#!/usr/bin/env python3\n"
             "import fcntl, os, signal, subprocess, sys, time\n"
-            "lock_fd=os.open(os.environ['AILU_WRITE_LOCK'],os.O_CREAT|os.O_RDWR,0o600)\n"
+            "lock_fd=os.open(os.environ['GATEWAY_TEST_WRITE_LOCK'],os.O_CREAT|os.O_RDWR,0o600)\n"
             "fcntl.flock(lock_fd,fcntl.LOCK_EX)\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "marker = os.environ['AILU_GRANDCHILD_MARKER']\n"
-            "with open(os.environ['AILU_PARENT_MARKER'],'w',encoding='utf-8') as h: h.write('started')\n"
+            "marker = os.environ['GATEWAY_TEST_GRANDCHILD_MARKER']\n"
+            "with open(os.environ['GATEWAY_TEST_PARENT_MARKER'],'w',encoding='utf-8') as h: h.write('started')\n"
             "code = (\"import os,signal,sqlite3,time\\n\"\n"
             "        \"signal.signal(signal.SIGTERM,signal.SIG_IGN)\\n\"\n"
-            "        \"p=os.environ['AILU_GRANDCHILD_MARKER']\\n\"\n"
-            "        \"db=os.environ['AILU_STATE_DB']\\n\"\n"
-            "        \"proposal=os.environ['AILU_SECOND_PROPOSAL_ID']\\n\"\n"
-            "        \"overlap=os.environ['AILU_OVERLAP_MARKER']\\n\"\n"
+            "        \"p=os.environ['GATEWAY_TEST_GRANDCHILD_MARKER']\\n\"\n"
+            "        \"db=os.environ['GATEWAY_TEST_STATE_DB']\\n\"\n"
+            "        \"proposal=os.environ['GATEWAY_TEST_SECOND_PROPOSAL_ID']\\n\"\n"
+            "        \"overlap=os.environ['GATEWAY_TEST_OVERLAP_MARKER']\\n\"\n"
             "        \"while True:\\n\"\n"
             "        \"  try:\\n\"\n"
             "        \"    with sqlite3.connect(db,timeout=0.05) as c:\\n\"\n"
@@ -2433,7 +2565,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "        \"    pass\\n\"\n"
             "        \"  with open(p,'a',encoding='utf-8') as h: h.write('tick'); h.flush()\\n\"\n"
             "        \"  time.sleep(0.02)\\n\")\n"
-            "subprocess.Popen([os.environ['AILU_REAL_PYTHON'], '-c', code], env=os.environ.copy(),\n"
+            "subprocess.Popen([os.environ['GATEWAY_TEST_REAL_PYTHON'], '-c', code], env=os.environ.copy(),\n"
             "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "time.sleep(60)\n",
             encoding="utf-8",
@@ -2456,15 +2588,15 @@ class AiluMemoryWriteTests(unittest.TestCase):
             "fencing_token": second_prepared["fencing_token"],
         }
         environment = {
-            "AILU_FAKE_CLOSEOUT_SCRIPT": str(fake_python),
-            "AILU_GRANDCHILD_MARKER": str(marker),
-            "AILU_PARENT_MARKER": str(parent_marker),
-            "AILU_REAL_PYTHON": sys.executable,
-            "AILU_OVERLAP_MARKER": str(overlap_marker),
-            "AILU_STATE_DB": str(self.box.state_db),
-            "AILU_SECOND_PROPOSAL_ID": second_prepared["proposal_id"],
-            "AILU_WRITE_LOCK": str(self.box.runtime / "locks" / "closeout.lock"),
-            "AILU_FORCE_KILLPG_PERMISSION_ERROR": "1",
+            "GATEWAY_TEST_FAKE_CLOSEOUT_SCRIPT": str(fake_python),
+            "GATEWAY_TEST_GRANDCHILD_MARKER": str(marker),
+            "GATEWAY_TEST_PARENT_MARKER": str(parent_marker),
+            "GATEWAY_TEST_REAL_PYTHON": sys.executable,
+            "GATEWAY_TEST_OVERLAP_MARKER": str(overlap_marker),
+            "GATEWAY_TEST_STATE_DB": str(self.box.state_db),
+            "GATEWAY_TEST_SECOND_PROPOSAL_ID": second_prepared["proposal_id"],
+            "GATEWAY_TEST_WRITE_LOCK": str(self.box.runtime / "locks" / "closeout.lock"),
+            "GATEWAY_TEST_FORCE_KILLPG_PERMISSION_ERROR": "1",
         }
 
         def timed_apply() -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
@@ -2521,7 +2653,7 @@ class AiluMemoryWriteTests(unittest.TestCase):
         self.assertEqual(second_payload["status"], "cancelled")
         self.assertFalse(
             overlap_marker.exists(),
-            "a second Ailu write acquired the lock while the timed-out process group was alive",
+            "a second gateway write acquired the lock while the timed-out process group was alive",
         )
 
 

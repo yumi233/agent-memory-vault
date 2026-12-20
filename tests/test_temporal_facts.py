@@ -115,29 +115,29 @@ def mixed_newline_markdown(
 
 class TemporalProjectionTests(unittest.TestCase):
     def test_explicit_fact_postwrite_ignores_legacy_context_but_not_other_facts(self) -> None:
-        source = {"ailu.plugin-id"}
+        source = {"studio.plugin-id"}
         self.assertTrue(
             memory_closeout.legacy_context_candidate_for_explicit_fact(
                 source,
-                {"rel_path": "项目/Ailu.md", "fact_key": ""},
+                {"rel_path": "项目/Studio.md", "fact_key": ""},
             )
         )
         self.assertFalse(
             memory_closeout.legacy_context_candidate_for_explicit_fact(
                 source,
-                {"rel_path": "项目/same-slot.md", "fact_key": "ailu.plugin-id"},
+                {"rel_path": "项目/same-slot.md", "fact_key": "studio.plugin-id"},
             )
         )
         self.assertTrue(
             memory_closeout.legacy_context_candidate_for_explicit_fact(
                 source,
-                {"rel_path": "项目/other-fact.md", "fact_key": "ailu.version"},
+                {"rel_path": "项目/other-fact.md", "fact_key": "studio.version"},
             )
         )
         self.assertFalse(
             memory_closeout.legacy_context_candidate_for_explicit_fact(
                 set(),
-                {"rel_path": "项目/Ailu.md", "fact_key": ""},
+                {"rel_path": "项目/Studio.md", "fact_key": ""},
             )
         )
 

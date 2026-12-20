@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_state import secure_sqlite_connect
 
 try:  # pragma: no cover - platform import is exercised by its native CI job.
@@ -205,7 +206,7 @@ def normalize_transaction_binding(raw: dict[str, Any]) -> dict[str, str]:
     binding = {key: str(raw.get(key, "")).strip().lower() for key in REQUIRED_BINDING_FIELDS}
     if TRANSACTION_ID_RE.fullmatch(binding["transaction_id"]) is None:
         _deny("GENERATED_INDEX_TRANSACTION_INVALID")
-    if binding["actor"] not in {"codex", "claude", "ailu", "human", "migration", "test"}:
+    if binding["actor"] not in agent_hosts.ALL_ACTORS:
         _deny("GENERATED_INDEX_TRANSACTION_INVALID")
     if GIT_HEAD_RE.fullmatch(binding["git_head"]) is None:
         _deny("GENERATED_INDEX_TRANSACTION_INVALID")

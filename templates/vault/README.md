@@ -10,7 +10,7 @@
 
 正式记忆位于 `用户记忆/`、`项目/`、`工作流/`、`决策/` 和 `agent/`。所有自动写入均通过
 Write Gateway v2 的 `read-target → prepare → apply`，不允许直接编辑后补 claim。
-`codex`、`claude`、`ailu` 共用同一套路径租约、单调 fencing token、CAS、Git 回执和
+`codex`、`claude`、`antigravity` 共用同一套路径租约、单调 fencing token、CAS、Git 回执和
 closeout；未知 actor 统一拒绝。人工/Obsidian 外部编辑必须
 重新基于当前文件准备提案，或由 Codex/Claude 在明确用户授权下显式 adopt，不能静默覆盖。
 

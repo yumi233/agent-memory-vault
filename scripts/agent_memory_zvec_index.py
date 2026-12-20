@@ -721,6 +721,33 @@ class ZvecStore:
         self.open_existing()
         return self._collection
 
+    def fetch_embeddings(self, chunk_ids: list[str]) -> dict[str, list[float]]:
+        if not chunk_ids:
+            return {}
+        collection = self.collection
+        fetch_fn = getattr(collection, "fetch", None)
+        if not callable(fetch_fn):
+            return {}
+        try:
+            fetched = fetch_fn(ids=list(dict.fromkeys(chunk_ids)))
+        except Exception:
+            return {}
+        items = fetched.values() if isinstance(fetched, dict) else (fetched if isinstance(fetched, (list, tuple)) else ())
+        vectors_by_id: dict[str, list[float]] = {}
+        for item in items:
+            doc_id = str(getattr(item, "id", "") or "")
+            raw_vectors = getattr(item, "vectors", None)
+            if not doc_id or not isinstance(raw_vectors, dict):
+                continue
+            vec = raw_vectors.get("embedding")
+            if (
+                isinstance(vec, (list, tuple))
+                and len(vec) == self.embedding_dim
+                and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in vec)
+            ):
+                vectors_by_id[doc_id] = [float(v) for v in vec]
+        return vectors_by_id
+
     def replace_chunks(self, chunks: list[Chunk], embeddings: list[list[float]], old_chunk_ids: list[str]) -> None:
         zvec = self._load_zvec()
         if old_chunk_ids:
@@ -894,6 +921,51 @@ def upsert_chunks(conn: sqlite3.Connection, chunks: list[Chunk], model: str, dim
     )
 
 
+class _PreflightAbortError(Exception):
+    """Raised when the lazy embedder preflight fails before any doc state is mutated."""
+
+
+def _reusable_chunk_embeddings(
+    conn: sqlite3.Connection,
+    store: ZvecStore,
+    path: Path,
+    chunks: list[Chunk],
+    model: str,
+    dim: int,
+) -> dict[str, list[float]]:
+    wanted_shas = {chunk.chunk_sha256 for chunk in chunks if chunk.chunk_sha256}
+    if not wanted_shas:
+        return {}
+    rows = conn.execute(
+        """
+        SELECT chunk_id, chunk_sha256
+        FROM memory_vector_chunks
+        WHERE path=? AND embedding_model=? AND embedding_dim=?
+        ORDER BY chunk_index
+        """,
+        (str(path), model, dim),
+    ).fetchall()
+    candidate_id_by_sha: dict[str, str] = {}
+    for row in rows:
+        c_sha = str(row["chunk_sha256"] or "")
+        c_id = str(row["chunk_id"] or "")
+        if c_sha in wanted_shas and c_id and c_sha not in candidate_id_by_sha:
+            candidate_id_by_sha[c_sha] = c_id
+    if not candidate_id_by_sha:
+        return {}
+    fetch_fn = getattr(store, "fetch_embeddings", None)
+    if not callable(fetch_fn):
+        return {}
+    fetched = fetch_fn(list(candidate_id_by_sha.values()))
+    if not isinstance(fetched, dict) or not fetched:
+        return {}
+    return {
+        c_sha: fetched[c_id]
+        for c_sha, c_id in candidate_id_by_sha.items()
+        if c_id in fetched
+    }
+
+
 def refresh_doc(
     sqlite_index: Any,
     conn: sqlite3.Connection,
@@ -903,6 +975,7 @@ def refresh_doc(
     model: str,
     dim: int,
     force: bool = False,
+    ensure_preflight: Any = None,
 ) -> tuple[str, int, str]:
     try:
         prune_stale_identity(conn, store, doc)
@@ -936,7 +1009,32 @@ def refresh_doc(
         return ("skipped", 0, "empty_doc")
 
     try:
-        embeddings = embedder.embed_documents([chunk.chunk_text for chunk in chunks])
+        reused = (
+            {}
+            if force
+            else _reusable_chunk_embeddings(conn, store, doc.path, chunks, model, dim)
+        )
+        missing_indices = [
+            idx for idx, chunk in enumerate(chunks) if chunk.chunk_sha256 not in reused
+        ]
+        computed_by_index: dict[int, list[float]] = {}
+        if missing_indices:
+            if callable(ensure_preflight):
+                ensure_preflight()
+            missing_texts = [chunks[idx].chunk_text for idx in missing_indices]
+            new_embeddings = embedder.embed_documents(missing_texts)
+            if len(new_embeddings) != len(missing_indices):
+                raise EmbedderError(
+                    f"embedding_count_mismatch expected={len(missing_indices)} actual={len(new_embeddings)}"
+                )
+            for idx, vec in zip(missing_indices, new_embeddings, strict=True):
+                if len(vec) != dim:
+                    raise EmbedderError(f"embedding_dim_mismatch expected={dim} actual={len(vec)}")
+                computed_by_index[idx] = vec
+        embeddings = [
+            computed_by_index[idx] if idx in computed_by_index else reused[chunk.chunk_sha256]
+            for idx, chunk in enumerate(chunks)
+        ]
         actual_dim = len(embeddings[0])
         if actual_dim != dim:
             raise EmbedderError(f"embedding_dim_mismatch expected={dim} actual={actual_dim}")
@@ -946,6 +1044,8 @@ def refresh_doc(
         upsert_chunks(conn, chunks, model, dim)
         mark_state(conn, doc, "indexed", len(chunks), "", model, dim)
         return ("indexed", len(chunks), "")
+    except _PreflightAbortError:
+        raise
     except Exception as exc:
         mark_state(conn, doc, "error", len(chunks), str(exc), model, dim)
         return ("error", 0, str(exc))
@@ -1159,39 +1259,52 @@ def run_indexing(args: argparse.Namespace, sqlite_index: Any, conn: sqlite3.Conn
         stats["pruned_docs"] = pruned_docs
         stats["pruned_chunks"] = pruned_chunks
         errors.extend(prune_errors)
-    if deduped:
+    preflight_checked = False
+
+    def ensure_preflight() -> None:
+        nonlocal preflight_checked
+        if preflight_checked:
+            return
         try:
             preflight = embedder.embed_query("embedding preflight")
             if len(preflight) != args.embedding_dim:
-                raise EmbedderError(f"embedding_dim_mismatch expected={args.embedding_dim} actual={len(preflight)}")
+                raise EmbedderError(
+                    f"embedding_dim_mismatch expected={args.embedding_dim} actual={len(preflight)}"
+                )
         except Exception as exc:
-            stats["status"] = "error"
-            stats["errors"] = [str(exc)]
-            print_scan_result(stats, args.json)
-            return 2
-    for doc in deduped.values():
-        status, count, detail = refresh_doc(
-            sqlite_index,
-            conn,
-            store,
-            embedder,
-            doc,
-            str(binding["binding_id"]),
-            args.embedding_dim,
-            args.force,
-        )
-        if status == "indexed":
-            stats["docs_indexed"] = int(stats["docs_indexed"]) + 1
-            stats["chunks_indexed"] = int(stats["chunks_indexed"]) + count
-        elif status == "unchanged":
-            stats["docs_unchanged"] = int(stats["docs_unchanged"]) + 1
-        elif status == "skipped":
-            stats["docs_skipped"] = int(stats["docs_skipped"]) + 1
-        else:
-            stats["docs_error"] = int(stats["docs_error"]) + 1
-            cast_errors = stats["errors"]
-            if isinstance(cast_errors, list):
-                cast_errors.append(f"{doc.rel_path}: {detail}")
+            raise _PreflightAbortError(str(exc)) from exc
+        preflight_checked = True
+
+    try:
+        for doc in deduped.values():
+            status, count, detail = refresh_doc(
+                sqlite_index,
+                conn,
+                store,
+                embedder,
+                doc,
+                str(binding["binding_id"]),
+                args.embedding_dim,
+                args.force,
+                ensure_preflight=ensure_preflight,
+            )
+            if status == "indexed":
+                stats["docs_indexed"] = int(stats["docs_indexed"]) + 1
+                stats["chunks_indexed"] = int(stats["chunks_indexed"]) + count
+            elif status == "unchanged":
+                stats["docs_unchanged"] = int(stats["docs_unchanged"]) + 1
+            elif status == "skipped":
+                stats["docs_skipped"] = int(stats["docs_skipped"]) + 1
+            else:
+                stats["docs_error"] = int(stats["docs_error"]) + 1
+                cast_errors = stats["errors"]
+                if isinstance(cast_errors, list):
+                    cast_errors.append(f"{doc.rel_path}: {detail}")
+    except _PreflightAbortError as exc:
+        stats["status"] = "error"
+        stats["errors"] = [str(exc)]
+        print_scan_result(stats, args.json)
+        return 2
     if stats["errors"]:
         stats["status"] = "partial_error" if int(stats["docs_indexed"]) or int(stats["docs_unchanged"]) else "error"
     stats["parity"] = parity_report(conn, vault_root)
@@ -1436,6 +1549,12 @@ def parse_args() -> argparse.Namespace:
     if args.search_stdin:
         if args.search:
             parser.error("--search-stdin cannot be combined with --search")
+        try:
+            interactive = bool(sys.stdin is not None and sys.stdin.isatty())
+        except (AttributeError, ValueError, OSError):
+            interactive = False
+        if interactive:
+            parser.error("--search-stdin reads the query from standard input; pipe it in, e.g. printf '%s' '<query>' | memoryctl ...")
         payload = sys.stdin.buffer.read(64 * 1024 + 1)
         if len(payload) > 64 * 1024:
             parser.error("stdin query is too large")

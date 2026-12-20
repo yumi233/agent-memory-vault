@@ -44,6 +44,91 @@ class MemoryctlTaskSeenTests(unittest.TestCase):
         )
         return environment
 
+    def pending_command(self, environment: dict[str, str], *, actor: str = "codex", extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+        self.assertEqual(os.environ.get("AGENT_MEMORY_TEST_ISOLATED"), "1")
+        return subprocess.run(
+            [str(MEMORYCTL), "--actor", actor, "observe", *extra, "pending", "--limit", "2", "--json"],
+            cwd=ROOT, env=environment, text=True, capture_output=True, check=False,
+        )
+
+    def event_count(self) -> int:
+        with contextlib.closing(sqlite3.connect(os.environ["AGENT_MEMORY_TEST_STATE_DB"])) as connection:
+            return int(connection.execute("SELECT COUNT(*) FROM memory_use_events").fetchone()[0])
+
+    def test_pending_without_stable_identity_is_unavailable_without_denominator(self) -> None:
+        for identity in ("", "memoryctl-invocation-fixture"):
+            with self.subTest(identity=identity):
+                environment = self.sessionless_environment()
+                if identity:
+                    environment["AGENT_MEMORY_TASK_ID"] = identity
+                before = self.event_count()
+                completed = self.pending_command(environment)
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                payload = json.loads(completed.stdout)
+                self.assertFalse(payload["available"])
+                self.assertIsNone(payload["total"])
+                self.assertEqual(payload["reason_code"], "CURRENT_TASK_ID_UNAVAILABLE")
+                self.assertEqual(self.event_count(), before)
+
+    def test_pending_host_identity_wins_and_read_does_not_create_task_seen(self) -> None:
+        for actor, host_key in (("codex", "CODEX_THREAD_ID"), ("claude", "CLAUDE_SESSION_ID")):
+            with self.subTest(actor=actor):
+                environment = self.sessionless_environment()
+                environment[host_key] = "pending-host-fixture-" + actor
+                environment["AGENT_MEMORY_TASK_ID"] = "wrong-inherited-task"
+                before = self.event_count()
+                completed = self.pending_command(environment, actor=actor)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                payload = json.loads(completed.stdout)
+                self.assertTrue(payload["available"])
+                self.assertEqual(payload["task_id"], observability.task_ref(environment[host_key], actor))
+                self.assertNotIn(environment[host_key], completed.stdout)
+                self.assertNotIn("wrong-inherited-task", completed.stdout)
+                self.assertEqual(self.event_count(), before)
+
+    def test_pending_explicit_task_environment_is_usable_without_host(self) -> None:
+        environment = self.sessionless_environment()
+        environment["AGENT_MEMORY_TASK_ID"] = "stable-task-fixture"
+        before = self.event_count()
+        completed = self.pending_command(environment)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(json.loads(completed.stdout)["task_id"], observability.task_ref("stable-task-fixture", "codex"))
+        self.assertEqual(self.event_count(), before)
+
+    def test_pending_child_actor_override_is_rejected_before_observation(self) -> None:
+        environment = self.sessionless_environment()
+        environment["CODEX_THREAD_ID"] = "pending-safe-fixture"
+        before = self.event_count()
+        for options in (("--actor", "claude"), ("--actor=claude",), ("--act", "claude")):
+            with self.subTest(options=options):
+                completed = self.pending_command(environment, extra=options)
+                self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
+                self.assertIn("observe actor override is forbidden", completed.stderr)
+        self.assertEqual(self.event_count(), before)
+
+    def test_search_child_and_denominator_share_authoritative_host_identity(self) -> None:
+        self.assertEqual(os.environ.get("AGENT_MEMORY_TEST_ISOLATED"), "1")
+        environment = self.sessionless_environment()
+        environment["CODEX_THREAD_ID"] = "search-authoritative-host-fixture"
+        environment["AGENT_MEMORY_TASK_ID"] = "search-stale-task-override"
+        completed = subprocess.run(
+            [str(MEMORYCTL), "--actor", "codex", "search", "host identity fixture", "--semantic-mode", "off", "--json"],
+            cwd=ROOT, env=environment, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        expected = observability.task_ref(environment["CODEX_THREAD_ID"], "codex")
+        stale = observability.task_ref(environment["AGENT_MEMORY_TASK_ID"], "codex")
+        with contextlib.closing(sqlite3.connect(os.environ["AGENT_MEMORY_TEST_STATE_DB"])) as connection:
+            events = connection.execute(
+                "SELECT task_id,event_type FROM memory_use_events WHERE actor='codex' AND task_id IN (?,?)",
+                (expected, stale),
+            ).fetchall()
+            search = connection.execute("SELECT task_id FROM memory_search_log WHERE actor='codex' ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertTrue(events)
+        self.assertEqual({row[0] for row in events}, {expected})
+        self.assertTrue({"task_seen", "search_completed"}.issubset({row[1] for row in events}))
+        self.assertEqual(search[0], expected)
+
     def test_first_task_call_is_idempotently_observed(self) -> None:
         self.assertEqual(
             os.environ.get("AGENT_MEMORY_TEST_ISOLATED"),

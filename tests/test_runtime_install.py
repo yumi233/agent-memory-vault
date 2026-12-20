@@ -782,7 +782,7 @@ class RuntimeInstallTests(unittest.TestCase):
                 "---\n"
                 "memory_type: project\n"
                 "track: project\n"
-                "app_id: ailu\n"
+                "app_id: example-app\n"
                 "project_id: example-app\n"
                 "status: active\n"
                 "agent_scope: shared\n"
@@ -813,7 +813,7 @@ class RuntimeInstallTests(unittest.TestCase):
                 f"python = {json.dumps(str(managed_python(runtime)))}\n"
                 "\n[write_gateway]\n"
                 'mode = "enforce"\nwriter_protocol_version = 2\nstate_schema_required = 4\n'
-                'canonical_actors = ["codex", "claude", "ailu"]\n'
+                'canonical_actors = ["codex", "claude", "antigravity"]\n'
                 "path_fencing = true\nclaims_are_projection = true\nfull_vault = true\n",
                 encoding="utf-8",
             )
@@ -941,23 +941,19 @@ class RuntimeInstallTests(unittest.TestCase):
                 "-S",
                 str(memoryctl),
                 "--actor",
-                "ailu",
+                "codex",
                 "retrieve",
+                private_query,
+                "--app-id",
+                "example-app",
+                "--current-project",
+                "example-app",
                 "--json",
             ]
-            self.assertNotIn(private_query, retrieve_command)
             retrieved = subprocess.run(
                 retrieve_command,
                 cwd=runtime,
                 env=runtime_environment,
-                input=json.dumps(
-                    {
-                        "schema_version": 2,
-                        "query": private_query,
-                        "app_id": "ailu",
-                        "project_id": "example-app",
-                    }
-                ),
                 text=True,
                 capture_output=True,
                 timeout=60,
@@ -1126,7 +1122,7 @@ class RuntimeInstallTests(unittest.TestCase):
                 manifest["capabilities"]["write_gateway"],
                 runtime_installer.WRITE_GATEWAY_CAPABILITIES,
             )
-            self.assertEqual(manifest["canonical_actors"], ["codex", "claude", "ailu"])
+            self.assertEqual(manifest["canonical_actors"], ["codex", "claude", "antigravity"])
             transition = json.loads(
                 (root / "config" / "runtime-transition.json").read_text(encoding="utf-8")
             )
@@ -1156,7 +1152,7 @@ class RuntimeInstallTests(unittest.TestCase):
                 f"python = {json.dumps(str(managed_python(root)))}\n"
                 "\n[write_gateway]\n"
                 'mode = "enforce"\nwriter_protocol_version = 2\nstate_schema_required = 4\n'
-                'canonical_actors = ["codex", "claude", "ailu"]\n'
+                'canonical_actors = ["codex", "claude", "antigravity"]\n'
                 "path_fencing = true\nclaims_are_projection = true\nfull_vault = true\n",
                 encoding="utf-8",
             )
@@ -1258,6 +1254,27 @@ class RuntimeInstallTests(unittest.TestCase):
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             self.assertEqual(json.loads(second.stdout)["changed"], [])
             self.assertEqual(local_adapter.read_text(encoding="utf-8"), "LOCAL = True\n")
+
+            # A Runtime installed before Antigravity joined carries the exact
+            # former gateway list; an upgrade accepts it and writes the current one.
+            manifest_path = root / "config" / "runtime-manifest.json"
+            previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+            previous["canonical_actors"] = ["codex", "claude", "ailu"]
+            manifest_path.write_text(json.dumps(previous), encoding="utf-8")
+            upgraded = subprocess.run(
+                [sys.executable, str(INSTALLER), "--config-root", str(root), "--json"],
+                cwd=REPO_ROOT,
+                env=runtime_environment,
+                text=True,
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+            self.assertEqual(
+                json.loads(manifest_path.read_text(encoding="utf-8"))["canonical_actors"],
+                ["codex", "claude", "antigravity"],
+            )
 
     def test_install_repairs_config_and_existing_sqlite_modes(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:

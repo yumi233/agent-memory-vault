@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import assert_runtime_ready, env_value, expand_path, load_config
 import agent_memory_safety as memory_safety
 from agent_memory_state import (
@@ -45,7 +46,7 @@ GIT_ROOT = expand_path(env_value("GIT_ROOT", str(VAULT_ROOT)))
 STATE_DB = expand_path(env_value("STATE_DB", "$HOME/.config/agent-memory/state.sqlite"))
 WRITER_PROTOCOL_VERSION = 2
 STATE_SCHEMA_REASON_CODE = "STATE_SCHEMA_MIGRATION_REQUIRED"
-CANONICAL_WRITER_ACTORS = ("codex", "claude", "ailu")
+CANONICAL_WRITER_ACTORS = agent_hosts.CANONICAL_WRITER_ACTORS
 SUPPORTED_LEDGER_ACTORS = (*CANONICAL_WRITER_ACTORS, "human", "migration", "test")
 HUMAN_CONFIRMATION_CAPABILITY_APPROVER = "human_confirmation_capability_v1"
 SENSITIVE_CONFIRMATION_ACTIONS = {"ADOPT", "MIGRATE_LEGACY_SCOPE"}
@@ -174,17 +175,28 @@ def content_hashes(payload: bytes, *, max_bytes: int | None = None) -> ContentDi
 
 
 def _absolute_lexical(path: Path) -> Path:
+    """Normalize an operator-configured path (Vault root, Git root).
+
+    Only configuration may use ``$VAR`` expansion; caller-supplied targets go
+    through :func:`_absolute_literal` so a request cannot read process
+    environment values back through an echoed path (audit run-1, 4.1).
+    """
     return Path(os.path.abspath(os.path.expandvars(str(path.expanduser()))))
+
+
+def _absolute_literal(path: Path) -> Path:
+    """Normalize a caller-supplied path lexically without expanding ``$VAR``."""
+    return Path(os.path.abspath(str(path)))
 
 
 def _reject_symlinks(path: Path, *, stop_at: Path | None = None) -> None:
     """Reject any existing symlink component between stop_at and path."""
-    absolute = _absolute_lexical(path)
+    absolute = _absolute_literal(path)
     if stop_at is None:
         current = Path(absolute.anchor)
         parts = absolute.parts[1:]
     else:
-        stop = _absolute_lexical(stop_at)
+        stop = _absolute_literal(stop_at)
         try:
             relative = absolute.relative_to(stop)
         except ValueError as exc:
@@ -211,9 +223,9 @@ def canonical_target(raw_target: str | Path) -> CanonicalTarget:
     root_lexical = configured_root.resolve(strict=True)
     raw_path = Path(raw_target).expanduser()
     if not raw_path.is_absolute():
-        candidate = _absolute_lexical(root_lexical / raw_path)
+        candidate = _absolute_literal(root_lexical / raw_path)
     else:
-        raw_absolute = _absolute_lexical(raw_path)
+        raw_absolute = _absolute_literal(raw_path)
         relative: Path | None = None
         for root_alias in (configured_root, root_lexical):
             try:
@@ -221,7 +233,7 @@ def canonical_target(raw_target: str | Path) -> CanonicalTarget:
                 break
             except ValueError:
                 continue
-        candidate = _absolute_lexical(root_lexical / relative) if relative is not None else raw_absolute
+        candidate = _absolute_literal(root_lexical / relative) if relative is not None else raw_absolute
     # Walk the un-resolved path beneath the already-resolved vault root first.
     # Otherwise a child symlink can resolve outside and be misreported merely as
     # an out-of-bound path, losing the stronger symlink safety signal.
@@ -1498,7 +1510,7 @@ def recover_expired_validated_lease(
         expected_operation == "content_update"
         and expected_reconcile_action in {"ADD", "UPDATE"}
     )
-    if actor not in {"codex", "claude"} or not (
+    if actor not in agent_hosts.AGENT_HOST_SET or not (
         governance_recovery or content_update_recovery
     ):
         raise IntentError(
@@ -2238,31 +2250,6 @@ def create_intent(
         raise IntentError("SESSION_REQUIRED", "session id is required")
     if actor not in SUPPORTED_LEDGER_ACTORS:
         raise IntentError("ACTOR_UNSUPPORTED", "actor is not supported")
-    if actor == "ailu":
-        if not approval_required:
-            raise IntentError(
-                "APPROVAL_REQUIRED",
-                "ailu intents always require explicit user approval",
-            )
-        if str(asserted_by).strip().lower() not in {"user", "claude", "codex", "opencode"}:
-            raise IntentError(
-                "ASSERTED_BY_UNSUPPORTED",
-                "ailu must bind a supported factual asserter",
-            )
-        if store_proposal_snapshot:
-            raise IntentError(
-                "AILU_PROPOSAL_SNAPSHOT_FORBIDDEN",
-                "ailu proposal bodies must not be stored in the state database",
-            )
-        if (
-            not re.fullmatch(r"[0-9a-f]{64}", read_token)
-            or expected_base_exists is None
-            or not scope_app_id.strip()
-        ):
-            raise IntentError(
-                "AILU_READ_TOKEN_REQUIRED",
-                "ailu intents require a bound high-level read token",
-            )
     canonical = canonical_target(target)
     now_value = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     with connect() as conn:
@@ -2342,8 +2329,6 @@ def create_intent(
     normalized_target_status = _bounded_label(target_status, limit=64).lower()
     normalized_transition_reason = _bounded_label(transition_reason_sha256, limit=128).lower()
     if normalized_operation == "status_transition":
-        if actor == "ailu":
-            raise IntentError("STATUS_TRANSITION_ACTOR_FORBIDDEN", "ailu cannot transition formal memory status")
         if normalized_target_status not in {
             "active",
             "pending_verification",
@@ -2354,7 +2339,7 @@ def create_intent(
         if re.fullmatch(r"[0-9a-f]{64}", normalized_transition_reason) is None:
             raise IntentError("STATUS_TRANSITION_REASON_REQUIRED", "status transition reason must be hash-bound")
     elif normalized_operation == "governance_migration":
-        if actor not in {"codex", "claude", "migration"}:
+        if actor not in {*agent_hosts.AGENT_HOSTS, "migration"}:
             raise IntentError("OPERATION_FORBIDDEN", "governance migration is unavailable to this actor")
         if normalized_target_status or normalized_transition_reason:
             raise IntentError("OPERATION_INVALID", "governance migration has no status transition fields")
@@ -3866,10 +3851,7 @@ def protected_deletion_guard(
 def _session_value(explicit: str, actor: str = "codex") -> str:
     if explicit.strip():
         return explicit.strip()
-    keys = {
-        "codex": ("AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID"),
-        "claude": ("AGENT_MEMORY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"),
-    }.get(actor, ("AGENT_MEMORY_SESSION_ID",))
+    keys = agent_hosts.session_env_keys(actor)
     for key in keys:
         value = os.environ.get(key, "").strip()
         if value:
@@ -3881,7 +3863,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Create and verify Agent Memory write intents and receipts.")
     parser.add_argument(
         "--actor",
-        choices=("codex", "claude", "human", "migration", "test", "ailu"),
+        choices=agent_hosts.ALL_ACTORS,
         default="codex",
     )
     parser.add_argument("--session-id", default="")

@@ -70,7 +70,7 @@ keywords:
 - 索引会额外记录 `verified_at_source`：来自 frontmatter、摘要中的“最近验证”，或仅是文件 mtime 回退。mtime 不能冒充事实已复核。
 - `keywords`：搜索关键词。
 
-`pending_verification` 默认仍可发现，但只能作为待核验参考，`can_authorize_action=false`。`outdated` 与 `archived` 默认不进入普通结果，只有显式 `--include-inactive` 才作为历史参考返回。Audit 只生成复核任务，不能自行修改事实或状态。状态变化必须通过 Write Gateway v2 的 `operation=status_transition`；允许 `active → pending_verification/outdated/archived`，恢复 active 必须提供新的真实核验日期和证据，Ailu 不允许执行状态转换。
+`pending_verification` 默认仍可发现，但只能作为待核验参考，`can_authorize_action=false`。`outdated` 与 `archived` 默认不进入普通结果，只有显式 `--include-inactive` 才作为历史参考返回。Audit 只生成复核任务，不能自行修改事实或状态。状态变化必须通过 Write Gateway v2 的 `operation=status_transition`；允许 `active → pending_verification/outdated/archived`，恢复 active 必须提供新的真实核验日期和证据。
 
 风险门禁使用稳定 reason code：`METADATA_RISK_CLASS_NOT_EXPLICIT`、
 `METADATA_RISK_CLASS_INVALID`、`METADATA_RISK_CLASS_DOWNGRADE`。影子期记录

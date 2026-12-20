@@ -21,6 +21,18 @@ import agent_memory_migrate as migrate
 
 
 class HostAutomationClassifierTests(unittest.TestCase):
+    def test_ready_codex_only_policy_ignores_old_claude_configuration(self) -> None:
+        configured = Path("/old-claude/settings.json")
+        with mock.patch.object(doctor, "configured_path", return_value=configured):
+            for required_hosts in ({"codex"}, set()):
+                with self.subTest(required_hosts=required_hosts):
+                    self.assertIsNone(doctor.configured_or_required_host_path(
+                        "claude_settings_json", host="claude", required_hosts=required_hosts, default=configured,
+                    ))
+            self.assertEqual(doctor.configured_or_required_host_path(
+                "claude_settings_json", host="claude", required_hosts=None, default=configured,
+            ), configured)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name).resolve()
@@ -473,9 +485,18 @@ class HostAutomationClassifierTests(unittest.TestCase):
                 ("claude", "codex"),
             ),
         )
+        cases = (
+            *cases,
+            (
+                ["verify", "--publish-ready", "--require-host-hook", "antigravity", "--json"],
+                ("antigravity",),
+            ),
+        )
         for argv, expected in cases:
             with self.subTest(argv=argv):
                 with (
+                    # No Antigravity customization root: the default stays two hosts.
+                    mock.patch.object(automation.Path, "home", return_value=self.root),
                     mock.patch.object(sys, "argv", ["agent_memory_migrate.py", *argv]),
                     mock.patch.object(migrate, "migration_lock", return_value=mock.MagicMock()),
                     mock.patch.object(
@@ -490,6 +511,26 @@ class HostAutomationClassifierTests(unittest.TestCase):
                         no_host_hooks=False,
                         required_hosts=expected,
                     )
+
+    def test_require_host_hooks_adds_antigravity_where_it_is_installed(self) -> None:
+        (self.root / ".gemini" / "config").mkdir(parents=True)
+        with (
+            mock.patch.object(automation.Path, "home", return_value=self.root),
+            mock.patch.object(
+                sys, "argv",
+                ["agent_memory_migrate.py", "verify", "--publish-ready", "--require-host-hooks", "--json"],
+            ),
+            mock.patch.object(migrate, "migration_lock", return_value=mock.MagicMock()),
+            mock.patch.object(
+                migrate, "publish_ready_preflight", return_value={"ok": True, "status": "ready"},
+            ) as publish,
+            mock.patch("builtins.print"),
+        ):
+            self.assertEqual(migrate.main(), 0)
+        publish.assert_called_once_with(
+            no_host_hooks=False,
+            required_hosts=("antigravity", "claude", "codex"),
+        )
 
     def test_publish_ready_host_attestation_is_immediately_doctor_compatible(self) -> None:
         codex = self.root / ".codex"

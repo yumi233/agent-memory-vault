@@ -67,6 +67,7 @@ REQUIRED_LOCAL_FILES = [
     SCRIPT_ROOT / "agent_memory_explain.py",
     SCRIPT_ROOT / "agent_memory_index.py",
     SCRIPT_ROOT / "agent_memory_host_automation.py",
+    SCRIPT_ROOT / "agent_memory_hosts.py",
     SCRIPT_ROOT / "agent_memory_intent.py",
     SCRIPT_ROOT / "agent_memory_observability.py",
     SCRIPT_ROOT / "agent_memory_search.py",

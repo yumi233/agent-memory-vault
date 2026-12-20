@@ -36,6 +36,16 @@ import install_host_hooks as host_hooks
 import install_runtime as runtime_install
 
 
+# What the source config-plan reports when no cutover is active.
+NO_CUTOVER_TRANSITION = {
+    "schema_version": 1,
+    "mutation": "none",
+    "status": "not_applicable",
+    "active_cutover": False,
+    "reason_code": "",
+}
+
+
 def load_posix_installer():
     path = SCRIPTS_ROOT / "install-posix.py"
     loader = importlib.machinery.SourceFileLoader("test_install_posix_module", str(path))
@@ -145,16 +155,16 @@ def safe_governance_doctor_payload(
     *,
     legacy_scope_documents: int = 0,
 ) -> dict[str, object]:
-    target = vault / "项目" / "Ailu事实-插件ID.md"
+    target = vault / "项目" / "Studio事实-插件ID.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         "---\n"
         f"memory_id: {'a' * 64}\n"
         "status: active\nagent_scope: shared\napp_id: agent-memory\n"
-        "project_id: ailu-plugin-id\ntemporal_policy: stable\n"
+        "project_id: studio-plugin-id\ntemporal_policy: stable\n"
         "review_after_days: 90\nrisk_class: action_sensitive\n"
-        "fact_key: ailu.plugin_id\nvalid_from: 2026-08-25\n"
-        "verified_at: 2026-08-25\n---\n# Ailu plugin id\n",
+        "fact_key: studio.plugin_id\nvalid_from: 2026-08-25\n"
+        "verified_at: 2026-08-25\n---\n# Studio plugin id\n",
         encoding="utf-8",
     )
     with mock.patch.object(memory_doctor, "VAULT_ROOT", vault), mock.patch.object(
@@ -168,7 +178,7 @@ def safe_governance_doctor_payload(
         "message": "Governance migration remains.",
         "detail": governance,
     }
-    rel_path = "项目/Ailu事实-插件ID.md"
+    rel_path = "项目/Studio事实-插件ID.md"
     payload["checks"][2] = {
         "name": "temporal_fact_coverage",
         "status": "fail",
@@ -693,7 +703,7 @@ class MemoryV2CoreTests(unittest.TestCase):
                 "write_gateway": {
                     "writer_protocol_version": 2,
                     "state_schema_required": 3,
-                    "canonical_actors": ["codex", "claude", "ailu"],
+                    "canonical_actors": ["codex", "claude", "antigravity"],
                 },
             }):
                 healthy, detail = doctor.writer_protocol_health(conn)
@@ -819,7 +829,7 @@ class MemoryV2CoreTests(unittest.TestCase):
                 "confirmation_reference": "task:exact-proposal-v2",
             })
             self.assertEqual(parsed[5], "codex")
-            writer.ACTOR = "ailu"
+            writer.ACTOR = "claude"
             with self.assertRaises(writer.MemoryWriteError):
                 writer._validate_apply_request({
                     "schema_version": 2,
@@ -915,92 +925,103 @@ class MemoryV2CoreTests(unittest.TestCase):
         })
         self.assertTrue(result["ok"])
 
+    def _codex_route_fixture(self, home: Path) -> tuple[Path, dict[str, object], dict[str, object]]:
+        runtime = home / "runtime"
+        python = runtime / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        (runtime / "scripts").mkdir(parents=True)
+        python.write_text("python\n", encoding="utf-8")
+        (runtime / "scripts" / "memoryctl").write_text("memoryctl\n", encoding="utf-8")
+        managed = {
+            "type": "command",
+            "command": host_automation.canonical_hook_command(
+                python, runtime, host_automation.codex_stop_hook_spec()
+            ),
+            "timeout": 320,
+        }
+        hooks = {"Stop": [{"hooks": [managed]}]}
+        marker = {
+            "preflight_attestation": {
+                "host_hooks": {
+                    "policy": "required",
+                    "verified": True,
+                    "hosts": ["codex"],
+                    "codex": {
+                        "config_hooks_enabled": True,
+                        "semantic_routes": host_automation.classify_codex_hooks(
+                            hooks, runtime_python=python, runtime_root=runtime,
+                        ),
+                    },
+                }
+            }
+        }
+        return runtime, hooks, marker
+
     def test_required_codex_hook_attestation_ignores_unrelated_config_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
+            runtime, hooks_payload, marker = self._codex_route_fixture(home)
             codex = home / ".codex"
             codex.mkdir()
             hooks = codex / "hooks.json"
-            hooks.write_text('{"hooks":{"Stop":[]}}\n', encoding="utf-8")
-            original_config = 'service_tier = "default"\n[features]\nhooks = true\n'
+            hooks.write_text(json.dumps({"hooks": hooks_payload}), encoding="utf-8")
             config = codex / "config.toml"
-            config.write_text(original_config, encoding="utf-8")
-            marker = {
-                "preflight_attestation": {
-                    "host_hooks": {
-                        "policy": "required",
-                        "verified": True,
-                        "hosts": ["codex"],
-                        # Deliberately model the currently installed legacy
-                        # marker so the safe Runtime upgrade restores service
-                        # without weakening the dedicated Hook digest.
-                        "codex": {
-                            "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
-                            "config_sha256": hashlib.sha256(original_config.encode()).hexdigest(),
-                        },
-                    }
-                }
-            }
+            config.write_text('service_tier = "default"\n[features]\nhooks = true\n', encoding="utf-8")
+            # Codex rewrites unrelated settings, and other apps add their own
+            # Hooks; neither may invalidate the dedicated managed Stop route.
             config.write_text(
                 'model = "gpt-5.6-sol"\nservice_tier = "priority"\n'
                 'model_reasoning_effort = "max"\n[features]\nhooks = true\n',
                 encoding="utf-8",
             )
-            with mock.patch.object(memory_env.Path, "home", return_value=home):
+            hooks_payload["Stop"].append({"hooks": [{"type": "command", "command": "notify.sh", "timeout": 10}]})
+            hooks_payload["UserPromptSubmit"] = [{"hooks": [{"type": "command", "command": "hint.py", "timeout": 5}]}]
+            hooks.write_text(json.dumps({"hooks": hooks_payload}), encoding="utf-8")
+            with (
+                mock.patch.object(memory_env.Path, "home", return_value=home),
+                mock.patch.object(memory_env, "RUNTIME_ROOT", runtime),
+            ):
                 result = memory_env.managed_host_hook_integrity(marker)
-        self.assertTrue(result["ok"])
+        self.assertTrue(result["ok"], result)
         self.assertEqual(result["mismatched_count"], 0)
 
-    def test_required_codex_hook_attestation_fails_closed_on_hook_hash_drift(self) -> None:
+    def test_required_codex_hook_attestation_fails_closed_when_the_managed_route_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
+            runtime, hooks_payload, marker = self._codex_route_fixture(home)
             codex = home / ".codex"
             codex.mkdir()
             hooks = codex / "hooks.json"
-            hooks.write_text('{"hooks":{"Stop":[]}}\n', encoding="utf-8")
-            expected_hooks = hashlib.sha256(hooks.read_bytes()).hexdigest()
             (codex / "config.toml").write_text("[features]\nhooks = true\n", encoding="utf-8")
-            marker = {
-                "preflight_attestation": {
-                    "host_hooks": {
-                        "policy": "required",
-                        "verified": True,
-                        "hosts": ["codex"],
-                        "codex": {
-                            "hooks_sha256": expected_hooks,
-                            "config_hooks_enabled": True,
-                        },
-                    }
-                }
-            }
-            hooks.write_text('{"hooks":{"Stop":[{"hooks":[]}]}}\n', encoding="utf-8")
-            with mock.patch.object(memory_env.Path, "home", return_value=home):
-                result = memory_env.managed_host_hook_integrity(marker)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["reason_code"], "HOST_HOOK_ATTESTATION_MISMATCH")
+            managed = hooks_payload["Stop"][0]["hooks"][0]
+            for live in (
+                {"Stop": [{"hooks": []}]},
+                {"Stop": [{"hooks": [managed]}, {"hooks": [dict(managed)]}]},
+                {"Stop": [{"enabled": False, "hooks": [managed]}]},
+                {"Stop": [{"hooks": [dict(managed, timeout=20)]}]},
+            ):
+                with self.subTest(live=live):
+                    hooks.write_text(json.dumps({"hooks": live}), encoding="utf-8")
+                    with (
+                        mock.patch.object(memory_env.Path, "home", return_value=home),
+                        mock.patch.object(memory_env, "RUNTIME_ROOT", runtime),
+                    ):
+                        result = memory_env.managed_host_hook_integrity(marker)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["reason_code"], "HOST_HOOK_ATTESTATION_MISMATCH")
 
     def test_required_codex_hook_attestation_fails_closed_when_hooks_are_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             home = Path(temporary)
+            runtime, hooks_payload, marker = self._codex_route_fixture(home)
             codex = home / ".codex"
             codex.mkdir()
-            hooks = codex / "hooks.json"
-            hooks.write_text('{"hooks":{"Stop":[]}}\n', encoding="utf-8")
+            (codex / "hooks.json").write_text(json.dumps({"hooks": hooks_payload}), encoding="utf-8")
             (codex / "config.toml").write_text("[features]\nhooks = false\n", encoding="utf-8")
-            marker = {
-                "preflight_attestation": {
-                    "host_hooks": {
-                        "policy": "required",
-                        "verified": True,
-                        "hosts": ["codex"],
-                        "codex": {
-                            "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
-                            "config_hooks_enabled": True,
-                        },
-                    }
-                }
-            }
-            with mock.patch.object(memory_env.Path, "home", return_value=home):
+            with (
+                mock.patch.object(memory_env.Path, "home", return_value=home),
+                mock.patch.object(memory_env, "RUNTIME_ROOT", runtime),
+            ):
                 result = memory_env.managed_host_hook_integrity(marker)
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason_code"], "HOST_HOOK_ATTESTATION_MISMATCH")
@@ -1183,7 +1204,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'mode = "enforce"\n'
             "writer_protocol_version = 2\n"
             "state_schema_required = 4\n"
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             "path_fencing = true\n"
             "claims_are_projection = true\n"
             "full_vault = true\n"
@@ -1369,6 +1390,33 @@ class MemoryV2CoreTests(unittest.TestCase):
             self.assertNotIn("accepted_returncodes", call.kwargs)
         publish.assert_called_once()
 
+    def test_ready_reattest_preserves_verified_hybrid_v2_baseline(self) -> None:
+        manifest = {
+            "manifest_sha256": "a" * 64,
+            "bundle_sha256": "b" * 64,
+            "install_id": "c" * 64,
+            "runtime_anchor_sha256": "d" * 64,
+        }
+        active = {"sha256": "e" * 64, "ranking_version": "hybrid-v2"}
+        baseline = "f" * 64
+        marker = {"phase": "ready", "preflight_attestation": {**manifest, "config_sha256": baseline}}
+        verified = {
+            "ok": True,
+            "config_sha256": active["sha256"],
+            "shadow_cutover_integrity": {"ok": True},
+        }
+        with mock.patch.object(migrate, "_runtime_json_object", return_value=marker), mock.patch.object(
+            migrate, "managed_config_integrity", return_value=verified
+        ) as integrity:
+            self.assertEqual(migrate._ready_config_attestation_sha256(active, manifest), baseline)
+            integrity.return_value = {**verified, "shadow_cutover_integrity": {"ok": False}}
+            with self.assertRaisesRegex(ValueError, "SHADOW_CUTOVER_ATTESTATION_REQUIRED"):
+                migrate._ready_config_attestation_sha256(active, manifest)
+        self.assertEqual(
+            migrate._ready_config_attestation_sha256({**active, "ranking_version": "hybrid-v2-shadow"}, manifest),
+            active["sha256"],
+        )
+
     def test_ready_runtime_can_issue_fresh_preflight_capability(self) -> None:
         marker = {
             "phase": "ready",
@@ -1442,6 +1490,36 @@ class MemoryV2CoreTests(unittest.TestCase):
             ),
             "MERGE_REQUIRED",
         )
+
+    def test_user_direct_low_similarity_add_updates_only_the_unique_bound_target(self) -> None:
+        request = dict(
+            action="ADD",
+            recommended_target_key="项目/example.md",
+            selected_target_key="项目/example.md",
+            candidate_target_keys={"项目/example.md"},
+            target_exists=True,
+            target_canonical_sha256="a" * 64,
+            proposal_canonical_sha256="b" * 64,
+            source_class="user_direct",
+            asserted_by="user",
+        )
+        self.assertEqual(writer._promote_user_direct_exact_noop(**request), "UPDATE")
+        blocked_changes = (
+            {"candidate_target_keys": {"项目/example.md", "项目/other.md"}},
+            {"candidate_target_keys": set()},
+            {"candidate_target_keys": None},
+            {"recommended_target_key": "项目/other.md"},
+            {"target_exists": False},
+            {"proposal_canonical_sha256": "a" * 64},
+            {"source_class": "local_verified"},
+            {"asserted_by": "codex"},
+        )
+        for changes in blocked_changes:
+            with self.subTest(changes=changes):
+                self.assertEqual(
+                    writer._promote_user_direct_exact_noop(**(request | changes)),
+                    "ADD",
+                )
 
     def test_strong_publish_refuses_terminal_markdown_index_drift(self) -> None:
         class FakeConnection:
@@ -1556,7 +1634,7 @@ class MemoryV2CoreTests(unittest.TestCase):
         )
 
     def test_automatic_writers_cannot_use_low_level_mutating_clis(self) -> None:
-        for actor in ("codex", "claude", "ailu"):
+        for actor in ("codex", "claude", "antigravity"):
             with self.subTest(actor=actor), self.assertRaisesRegex(
                 intent.IntentError,
                 "must mutate memory through write",
@@ -1588,7 +1666,7 @@ class MemoryV2CoreTests(unittest.TestCase):
         self.assertIn('memory_root = "/private/vault"', prefix)
         self.assertIn('python = "/private/runtime/.venv/bin/python"', prefix)
         self.assertIn('[write_gateway]', text)
-        self.assertIn('canonical_actors = ["codex", "claude", "ailu"]', text)
+        self.assertIn('canonical_actors = ["codex", "claude", "antigravity"]', text)
         parsed = migrate._load_toml_text(text)
         semantic = parsed["semantic_retrieval"]
         self.assertEqual(parsed["shadow"]["state_dir"], "/private/runtime/shadow")
@@ -1620,7 +1698,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'legacy_actor = "retired-client" # remove this assignment only\r\n'
             'writer_protocol_version = 2\r\n'
             'state_schema_required = 4\r\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\r\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\r\n'
             'path_fencing = true\r\n'
             'claims_are_projection = true\r\n'
             'full_vault = true\r\n'
@@ -1682,7 +1760,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'mode = "enforce"\n'
             'writer_protocol_version = 2\n'
             'state_schema_required = 4\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\n'
             'claims_are_projection = true\n'
             'full_vault = true\n'
@@ -1723,7 +1801,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'mode = "enforce"\n'
             'writer_protocol_version = 2\n'
             'state_schema_required = 3\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\n'
             'claims_are_projection = true\n'
             'full_vault = true\n'
@@ -1763,7 +1841,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'config_root = "/private/custom-runtime"\n'
             '[write_gateway]\n'
             'mode = "enforce"\nwriter_protocol_version = 2\nstate_schema_required = 4\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\nclaims_are_projection = true\nfull_vault = true\n'
             '[semantic_retrieval]\n'
             'candidate_pool_min = 91\n'
@@ -1805,7 +1883,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'mode = "enforce"\n'
             'writer_protocol_version = 2\n'
             'state_schema_required = 4\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\n'
             'claims_are_projection = true\n'
             'full_vault = true\n'
@@ -1931,7 +2009,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'legacy_actor = "retired-client"\n'
             'writer_protocol_version = 2\n'
             'state_schema_required = 4\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\n'
             'claims_are_projection = true\n'
             'full_vault = true\n'
@@ -2012,7 +2090,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             'legacy_actor = "retired-client"\n'
             'writer_protocol_version = 2\n'
             'state_schema_required = 4\n'
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            'canonical_actors = ["codex", "claude", "antigravity"]\n'
             'path_fencing = true\n'
             'claims_are_projection = true\n'
             'full_vault = true\n'
@@ -2531,16 +2609,6 @@ class MemoryV2CoreTests(unittest.TestCase):
         self.assertIn("Assert-ExternalSourcePython $python.Source", text)
         self.assertIn("install_runtime owns the fixed target venv", text)
 
-    def test_only_canonical_ailu_app_id_is_accepted(self) -> None:
-        self.assertEqual(
-            writer.WRITABLE_ACTIONS,
-            {"ADD", "UPDATE", "ADOPT", "MIGRATE_LEGACY_SCOPE"},
-        )
-        with mock.patch.object(writer, "ACTOR", "ailu"):
-            with self.assertRaises(writer.MemoryWriteError) as raised:
-                writer._scope_request({"app_id": "retired-app", "project_id": "global"})
-        self.assertEqual(raised.exception.reason_code, "APP_ID_UNSUPPORTED")
-
     def test_closeout_session_transport_is_actor_specific(self) -> None:
         class FakeProcess:
             pid = 4321
@@ -2552,7 +2620,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             def poll(self):
                 return 0
 
-        for actor in ("codex", "claude", "ailu"):
+        for actor in ("codex", "claude", "antigravity"):
             with self.subTest(actor=actor), mock.patch.object(writer, "ACTOR", actor), mock.patch.object(
                 writer.subprocess, "Popen", return_value=FakeProcess()
             ) as popen, mock.patch.object(writer, "_posix_process_group_may_exist", return_value=False):
@@ -2561,11 +2629,8 @@ class MemoryV2CoreTests(unittest.TestCase):
             environment = popen.call_args.kwargs["env"]
             self.assertEqual(environment["AGENT_MEMORY_SESSION_ID"], f"{actor}-session")
             self.assertEqual(environment["MEMORY_ACTOR"], actor)
-            if actor == "ailu":
-                self.assertNotIn("--session-id", command)
-            else:
-                index = command.index("--session-id")
-                self.assertEqual(command[index + 1], f"{actor}-session")
+            index = command.index("--session-id")
+            self.assertEqual(command[index + 1], f"{actor}-session")
 
     def test_root_governance_reconcile_is_path_unique_without_relaxing_nonroot(self) -> None:
         base = {
@@ -2692,10 +2757,10 @@ class MemoryV2CoreTests(unittest.TestCase):
             "base_text": base,
         }
         cases = (
-            {"actor": "ailu"},
+            {"actor": "human"},
             {"target_relative_path": "INDEX.md"},
             {"target_relative_path": "其他/旧项目.md"},
-            {"requested_app_id": "ailu"},
+            {"requested_app_id": "other-app"},
             {"requested_project_id": ""},
             {"requested_project_id": "global"},
             {"legacy_scope_app_id": "other"},
@@ -2816,6 +2881,60 @@ class MemoryV2CoreTests(unittest.TestCase):
         self.assertEqual(result["recommended_action"], "MIGRATE_LEGACY_SCOPE")
         self.assertEqual(result["target_relative_path"], target.rel_path)
         self.assertTrue(result["scope_migration"])
+
+    def test_prepare_rejects_unsupported_asserter_before_safety_or_intent(self) -> None:
+        self.assertEqual(writer.ASSERTED_BY_VALUES, {"user", "claude", "codex", "antigravity"})
+        base = (
+            "---\n"
+            "memory_type: workflow\n"
+            "track: workflow\n"
+            "agent_scope: shared\n"
+            "status: active\n"
+            "---\n\n# 正文\n"
+        )
+        proposal = writer._legacy_scope_proposal(
+            actor="codex",
+            target_relative_path="工作流/旧流程.md",
+            requested_app_id="agent-memory",
+            requested_project_id="agent-memory-vault",
+            legacy_scope_app_id="agent-memory",
+            base_text=base,
+        )
+        target = SimpleNamespace(
+            rel_path="工作流/旧流程.md",
+            path=writer.write_intent.VAULT_ROOT / "工作流" / "旧流程.md",
+            target_key="target-key",
+        )
+        base_digest = intent.content_hashes(base.encode("utf-8"))
+        snapshot = (True, base_digest, "1" * 40, "a" * 64)
+        for asserted_by in ("opencode", "OpenCode", "agent"):
+            with self.subTest(asserted_by=asserted_by):
+                request = {
+                    "proposal_markdown": proposal,
+                    "target_relative_path": target.rel_path,
+                    "app_id": "agent-memory",
+                    "project_id": "agent-memory-vault",
+                    "read_token": "a" * 64,
+                    "migrate_legacy_scope": True,
+                    "legacy_scope_app_id": "agent-memory",
+                    "summary": "旧流程 scope 元数据迁移",
+                    "source_class": "user_direct",
+                    "knowledge_kind": "fact",
+                    "asserted_by": asserted_by,
+                    "evidence_ref": "task:test",
+                }
+                with mock.patch.object(writer, "ACTOR", "codex"), mock.patch.object(
+                    writer, "_formal_target", return_value=target
+                ), mock.patch.object(
+                    writer, "_scope_request", return_value=("agent-memory", "agent-memory-vault")
+                ), mock.patch.object(writer, "_target_snapshot", return_value=snapshot), mock.patch.object(
+                    writer.memory_safety, "assess_source"
+                ) as assess, mock.patch.object(writer.write_intent, "create_intent") as create:
+                    with self.assertRaises(writer.MemoryWriteError) as raised:
+                        writer.prepare(request, raw_session_id="codex-session")
+                self.assertEqual(raised.exception.reason_code, "SOURCE_METADATA_INVALID")
+                assess.assert_not_called()
+                create.assert_not_called()
 
     def test_legacy_scope_preserves_existing_canonical_app_and_global_project(self) -> None:
         base = (
@@ -3118,7 +3237,7 @@ class MemoryV2CoreTests(unittest.TestCase):
         manifest = {
             "schema_version": 2, "runtime_api_version": 2,
             "writer_protocol_version": 2, "state_schema_required": 3,
-            "canonical_actors": ["codex", "claude", "ailu"],
+            "canonical_actors": ["codex", "claude", "antigravity"],
             "files": {"memoryctl": "a" * 64}, "support_files": {}, "template_files": {},
             "bundle_sha256": "b" * 64, "install_id": "1" * 64,
             "runtime_anchor_sha256": "2" * 64,
@@ -3295,6 +3414,7 @@ class MemoryV2CoreTests(unittest.TestCase):
             "ok": True,
             "changed": True,
             "operations": ["REMOVE_WRITE_GATEWAY_LEGACY_ACTOR"],
+            "runtime_upgrade_transition": NO_CUTOVER_TRANSITION,
         }
         with mock.patch.object(module, "private_paths", return_value=paths), mock.patch.object(
             module, "host_policy", return_value=([], ["--no-host-hooks"])
@@ -3370,7 +3490,9 @@ class MemoryV2CoreTests(unittest.TestCase):
         with mock.patch.object(module, "private_paths", return_value=paths), mock.patch.object(
             module, "select_supported_python", return_value=Path("/opt/python3.12")
         ), mock.patch.object(module, "discover_installation", return_value=discovered), mock.patch.object(
-            module, "source_config_plan", return_value={"ok": True}
+            module,
+            "source_config_plan",
+            return_value={"ok": True, "runtime_upgrade_transition": NO_CUTOVER_TRANSITION},
         ), mock.patch.object(
             module,
             "source_state_plan",
@@ -3412,7 +3534,9 @@ class MemoryV2CoreTests(unittest.TestCase):
         with mock.patch.object(module, "private_paths", return_value=paths), mock.patch.object(
             module, "select_supported_python", return_value=Path("/opt/python3.12")
         ), mock.patch.object(module, "discover_installation", return_value=discovered), mock.patch.object(
-            module, "source_config_plan", return_value={"ok": True}
+            module,
+            "source_config_plan",
+            return_value={"ok": True, "runtime_upgrade_transition": NO_CUTOVER_TRANSITION},
         ), mock.patch.object(
             module,
             "source_state_plan",
@@ -3482,7 +3606,13 @@ class MemoryV2CoreTests(unittest.TestCase):
         with mock.patch.object(module, "private_paths", return_value=paths), mock.patch.object(
             module, "select_supported_python", return_value=Path("/opt/python3.12")
         ), mock.patch.object(module, "discover_installation", return_value=discovered), mock.patch.object(
-            module, "source_config_plan", return_value={"ok": True, "changed": False}
+            module,
+            "source_config_plan",
+            return_value={
+                "ok": True,
+                "changed": False,
+                "runtime_upgrade_transition": NO_CUTOVER_TRANSITION,
+            },
         ), mock.patch.object(
             module, "source_state_plan", return_value={"ok": True, "plan": {"blockers": []}}
         ), mock.patch.object(

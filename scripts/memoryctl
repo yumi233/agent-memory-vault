@@ -48,130 +48,8 @@ _WRITE_GATEWAY_CAPABILITIES = {
 _WINDOWS_READ_ONLY_ACTIONS = frozenset({"read-target", "status", "list"})
 
 
-def _bootstrap_regular_file_sha256(
-    path: Path,
-    *,
-    descriptor: int | None = None,
-) -> str:
-    """Hash one stable regular file before trusting its Runtime location."""
-
-    opened_here = descriptor is None
-    if opened_here:
-        try:
-            before = path.lstat()
-        except FileNotFoundError as exc:
-            raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_UNREADABLE") from exc
-        if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-            raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_UNSAFE")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(path, flags)
-        except OSError as exc:
-            raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_UNREADABLE") from exc
-    assert descriptor is not None
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_UNSAFE")
-        digest = hashlib.sha256()
-        offset = 0
-        while offset < before.st_size:
-            try:
-                block = os.pread(descriptor, min(1024 * 1024, before.st_size - offset), offset)
-            except (AttributeError, OSError) as exc:
-                raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_UNREADABLE") from exc
-            if not block:
-                raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_CHANGED")
-            digest.update(block)
-            offset += len(block)
-        after = os.fstat(descriptor)
-        if (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-        ) != (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime_ns,
-        ):
-            raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_CHANGED")
-        if opened_here:
-            current = path.lstat()
-            if (
-                current.st_dev,
-                current.st_ino,
-                current.st_size,
-                current.st_mtime_ns,
-            ) != (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-            ):
-                raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_CHANGED")
-        return digest.hexdigest()
-    finally:
-        if opened_here:
-            os.close(descriptor)
-
-
-def _ailu_snapshot_descriptor(path: str) -> int | None:
-    if os.name != "posix":
-        return None
-    for prefix in ("/dev/fd/", "/proc/self/fd/"):
-        suffix = path.removeprefix(prefix)
-        if suffix != path and suffix.isascii() and suffix.isdigit():
-            return int(suffix)
-    return None
-
-
-def _select_entry_identity(raw_entry: str) -> tuple[Path, Path]:
-    """Authenticate an Ailu-frozen entrypoint and recover its canonical root."""
-
-    runtime_root_raw = os.environ.get("AGENT_MEMORY_AILU_RUNTIME_ROOT")
-    expected_sha256 = os.environ.get("AGENT_MEMORY_AILU_ENTRYPOINT_SHA256")
-    if (runtime_root_raw is None) != (expected_sha256 is None):
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_SNAPSHOT_ENV_INCOMPLETE")
-    raw_path = Path(os.path.abspath(raw_entry))
-    if runtime_root_raw is None:
-        return raw_path, raw_path.parent.parent
-
-    assert expected_sha256 is not None
-    runtime_root = Path(runtime_root_raw)
-    if (
-        not runtime_root.is_absolute()
-        or runtime_root.parent == runtime_root
-        or os.path.realpath(runtime_root_raw) != runtime_root_raw
-    ):
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_RUNTIME_ROOT_INVALID")
-    try:
-        root_metadata = runtime_root.lstat()
-    except FileNotFoundError as exc:
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_RUNTIME_ROOT_INVALID") from exc
-    if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_RUNTIME_ROOT_INVALID")
-    if (
-        len(expected_sha256) != 64
-        or any(character not in "0123456789abcdef" for character in expected_sha256)
-    ):
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_SHA256_INVALID")
-
-    canonical_entry = runtime_root / "scripts" / "memoryctl"
-    descriptor = _ailu_snapshot_descriptor(str(raw_path))
-    if descriptor is None and os.path.normcase(str(raw_path)) != os.path.normcase(
-        str(canonical_entry)
-    ):
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_PATH_INVALID")
-    raw_sha256 = _bootstrap_regular_file_sha256(raw_path, descriptor=descriptor)
-    canonical_sha256 = _bootstrap_regular_file_sha256(canonical_entry)
-    if raw_sha256 != expected_sha256 or canonical_sha256 != expected_sha256:
-        raise SystemExit("RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_INTEGRITY_MISMATCH")
-    return canonical_entry, runtime_root
-
-
-_ENTRY_PATH, _ENTRY_ROOT = _select_entry_identity(__file__)
+_ENTRY_PATH = Path(os.path.abspath(__file__))
+_ENTRY_ROOT = _ENTRY_PATH.parent.parent
 
 
 def _bootstrap_assert_path(path: Path, kind: str) -> os.stat_result:
@@ -308,7 +186,7 @@ def _managed_bootstrap_attestation() -> dict[str, object] | None:
         or manifest.get("runtime_api_version") != 2
         or manifest.get("writer_protocol_version") != 2
         or manifest.get("state_schema_required") != STATE_SCHEMA_REQUIRED
-        or manifest.get("canonical_actors") != ["codex", "claude", "ailu"]
+        or manifest.get("canonical_actors") != ["codex", "claude", "antigravity"]
         or manifest.get("capabilities")
         != {"write_gateway": _WRITE_GATEWAY_CAPABILITIES}
         or _lexical_path(str(manifest.get("runtime_root", ""))) != _lexical_path(_ENTRY_ROOT)
@@ -597,7 +475,9 @@ _reexec_with_managed_runtime_python()
 if str(_ENTRY_PATH.parent) not in sys.path:
     sys.path.append(str(_ENTRY_PATH.parent))
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
+    RuntimeStateBusyError,
     RuntimeTransitionError,
     assert_runtime_ready,
     env_value,
@@ -639,8 +519,6 @@ COMMANDS = {
     "session-hook": SCRIPT_ROOT / "agent_memory_session_hook.py",
     "stop-hook": SCRIPT_ROOT / "agent_memory_stop_hook.py",
 }
-AILU_ACTOR = "ailu"
-AILU_COMMANDS = {"retrieve", "write", "version"}
 WIRE_SCHEMA_VERSION = 2
 PRIVATE_FILE_MODE = 0o600
 
@@ -868,11 +746,7 @@ def _isolated_script_command(
 
 
 def host_session_id(actor: str) -> str:
-    keys = {
-        "codex": ("AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID"),
-        "claude": ("AGENT_MEMORY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"),
-        "ailu": ("AGENT_MEMORY_SESSION_ID",),
-    }.get(actor, ("AGENT_MEMORY_SESSION_ID",))
+    keys = agent_hosts.session_env_keys(actor)
     for key in keys:
         value = os.environ.get(key, "").strip()
         if value:
@@ -929,10 +803,20 @@ def invocation_task_id(actor: str, explicit_session: str = "") -> str:
     return nonce
 
 
+def index_search_requested(forwarded: list[str]) -> bool:
+    """True for ``--search``, ``--search=…`` and argparse abbreviations of it."""
+
+    for item in forwarded:
+        option = str(item).split("=", 1)[0]
+        if len(option) >= 4 and option.startswith("--se") and "--search".startswith(option):
+            return True
+    return False
+
+
 def canonical_search_scope(forwarded: list[str], actor: str) -> list[str]:
     """Bind Search scope to the host actor and reject conflicting overrides."""
 
-    expected = actor if actor in {"codex", "claude"} else "shared"
+    expected = agent_hosts.actor_agent_scope(actor)
     normalized: list[str] = []
     declared: list[str] = []
     index = 0
@@ -962,8 +846,8 @@ def canonical_search_scope(forwarded: list[str], actor: str) -> list[str]:
     return [*normalized, "--agent-scope", expected]
 
 
-SHADOW_ACTIONS = frozenset({"start", "restart", "status", "canary", "cutover", "rollback"})
-SHADOW_MUTATION_ACTIONS = frozenset({"start", "restart", "canary", "cutover", "rollback"})
+SHADOW_ACTIONS = frozenset({"start", "restart", "status", "canary", "cutover", "rollback", "carryforward"})
+SHADOW_MUTATION_ACTIONS = frozenset({"start", "restart", "canary", "cutover", "rollback", "carryforward"})
 
 
 def canonical_shadow_args(forwarded: list[str]) -> tuple[str, list[str], bool]:
@@ -1007,7 +891,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--actor",
-        choices=("codex", "claude", "human", "migration", "test", "ailu"),
+        choices=agent_hosts.ALL_ACTORS,
         default=os.environ.get("MEMORY_ACTOR", "codex"),
     )
     parser.add_argument("command", choices=(*COMMANDS.keys(), "prewrite", "version"))
@@ -1051,6 +935,34 @@ def main() -> int:
     shadow_args: list[str] | None = None
     shadow_json_requested = False
     shadow_action = ""
+    pending_query = False
+    human_label_mutation = False
+    if args.command == "observe":
+        # Observe's child parser also accepts a global actor. The wrapper is
+        # the authority for both the task denominator and read-only inventory.
+        for item in raw_forwarded:
+            option = item.split("=", 1)[0]
+            if option == "--actor" or (
+                option.startswith("--") and len(option) > 2 and "--actor".startswith(option)
+            ):
+                print("observe actor override is forbidden", file=sys.stderr)
+                return 2
+        observe_options = [item for item in raw_forwarded if item != "--json"]
+        pending_query = bool(observe_options and observe_options[0] == "pending")
+        human_label_mutation = bool(
+            args.actor == "human"
+            and observe_options
+            and observe_options[0] == "label"
+            and any(
+                item == "--labeler-kind=human"
+                or (
+                    item == "--labeler-kind"
+                    and index + 1 < len(observe_options)
+                    and observe_options[index + 1] == "human"
+                )
+                for index, item in enumerate(observe_options)
+            )
+        )
     if args.command == "shadow":
         raw_shadow_args = list(args.args)
         if raw_shadow_args and raw_shadow_args[0] == "--":
@@ -1087,27 +999,32 @@ def main() -> int:
         print("zvec index maintenance requires --actor migration", file=sys.stderr)
         return 2
     try:
+        ready_command = (
+            "observe-human-label" if human_label_mutation else args.command
+        )
         transition = (
             assert_runtime_ready(
-                args.command,
+                ready_command,
                 side_effect_free_state=True,
             )
-            if recovery_query
-            else assert_runtime_ready(args.command)
+            if recovery_query or pending_query
+            else assert_runtime_ready(ready_command)
         )
     except RuntimeTransitionError as exc:
+        busy = isinstance(exc, RuntimeStateBusyError)
         if "--json" in args.args:
             print(json.dumps({
                 "schema_version": WIRE_SCHEMA_VERSION,
                 "ok": False,
                 "ready": False,
-                "reason_code": "RUNTIME_TRANSITION_INCOMPLETE",
+                "reason_code": "STATE_SNAPSHOT_BUSY" if busy else "RUNTIME_TRANSITION_INCOMPLETE",
+                **({"retryable": True} if busy else {}),
             }, ensure_ascii=False))
         else:
             print(str(exc), file=sys.stderr)
         return 2
     task_seen_request: tuple[str, str] | None = None
-    if transition.get("ready") and not recovery_query and args.command not in {
+    if transition.get("ready") and not recovery_query and not pending_query and args.command not in {
         "version",
         "explain",
         "migrate",
@@ -1116,26 +1033,18 @@ def main() -> int:
         "install-audit-launchagent",
         "retrieval-benchmark",
     }:
-        task_fallback = (
-            explicit_session_id(args.args) if args.actor != AILU_ACTOR else ""
-        )
+        task_fallback = explicit_session_id(args.args)
         task_seen_request = (
             invocation_task_id(args.actor, task_fallback),
             args.actor,
         )
-    if args.actor == AILU_ACTOR and args.command not in AILU_COMMANDS:
-        print(
-            "ailu may use only retrieve, write, or version",
-            file=sys.stderr,
-        )
-        return 2
-    if args.command == "content-migrate" and args.actor not in {"codex", "claude"}:
-        print("content-migrate requires a codex or claude actor", file=sys.stderr)
+    if args.command == "content-migrate" and args.actor not in agent_hosts.AGENT_HOST_SET:
+        print("content-migrate requires an interactive host actor", file=sys.stderr)
         return 2
     if args.command == "confirmation-capability" and args.actor != "human":
         print("confirmation-capability requires --actor human", file=sys.stderr)
         return 2
-    if args.actor in {"codex", "claude"} and args.command in {
+    if args.actor in agent_hosts.AGENT_HOST_SET and args.command in {
         "intent", "claim", "claims-expire", "observe-deletion", "observe-committed",
     }:
         print(
@@ -1183,17 +1092,6 @@ def main() -> int:
     forwarded = list(args.args)
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]
-    if args.actor == AILU_ACTOR and args.command == "retrieve":
-        # The private query and its scope are accepted only as controlled JSON
-        # on stdin.  Keeping the wrapper argv fixed also makes accidental query
-        # leakage observable and fail closed before a child is started.
-        if any(item != "--json" for item in forwarded):
-            print(
-                "ailu retrieve accepts request JSON on stdin only",
-                file=sys.stderr,
-            )
-            return 2
-        forwarded = ["--json"]
     if args.command == "prewrite":
         if not forwarded:
             print("prewrite requires a memory summary", file=sys.stderr)
@@ -1271,52 +1169,7 @@ def main() -> int:
     elif args.command == "write":
         current_session = host_session_id(args.actor)
         global_options = ["--actor", args.actor]
-        if args.actor == AILU_ACTOR:
-            # Keep the child argv to a small, non-private grammar.  In
-            # particular, reject both ``--session-id=value`` and argparse-style
-            # abbreviations such as ``--session`` before a child process is
-            # created.  The Ailu session exists only in the inherited private
-            # environment.
-            if any(item.startswith("--session") for item in forwarded):
-                print(
-                    "ailu write takes its private session from the environment only",
-                    file=sys.stderr,
-                )
-                return 2
-            if not forwarded or forwarded[0] not in {
-                "read-target",
-                "prepare",
-                "apply",
-                "cancel",
-                "status",
-                "list",
-            }:
-                print("ailu write action is invalid", file=sys.stderr)
-                return 2
-            normalized: list[str] = [forwarded[0]]
-            index = 1
-            while index < len(forwarded):
-                item = forwarded[index]
-                if item == "--json":
-                    if item not in normalized:
-                        normalized.append(item)
-                elif item in {"--lock-timeout", "--closeout-timeout"}:
-                    if index + 1 >= len(forwarded):
-                        print("ailu write option is incomplete", file=sys.stderr)
-                        return 2
-                    normalized.extend([item, forwarded[index + 1]])
-                    index += 1
-                elif item.startswith("--lock-timeout=") or item.startswith("--closeout-timeout="):
-                    normalized.append(item)
-                else:
-                    print(
-                        "ailu write accepts only controlled non-private options",
-                        file=sys.stderr,
-                    )
-                    return 2
-                index += 1
-            forwarded = normalized
-        if args.actor != AILU_ACTOR and current_session and "--session-id" not in forwarded:
+        if current_session and "--session-id" not in forwarded:
             global_options.extend(["--session-id", current_session])
         if "--json" in forwarded:
             forwarded = [item for item in forwarded if item != "--json"]
@@ -1327,11 +1180,7 @@ def main() -> int:
         forwarded = [item for item in forwarded if item != "--global"]
         current_session = host_session_id(args.actor)
         explicit_session = "--session-id" in forwarded
-        if not global_mode and args.command == "closeout" and args.actor in {
-            "codex",
-            "claude",
-            "ailu",
-        }:
+        if not global_mode and args.command == "closeout" and args.actor in agent_hosts.CANONICAL_WRITER_ACTORS:
             if not explicit_session and current_session:
                 forwarded.extend(["--session-id", current_session])
                 explicit_session = True
@@ -1351,7 +1200,15 @@ def main() -> int:
             flag in forwarded for flag in ("--commit", "--dry-run", "--prewrite")
         ):
             forwarded.append("--commit")
-    elif command_name == "search" and args.actor in {"codex", "claude"}:
+    elif command_name == "index" and args.actor in agent_hosts.AGENT_HOST_SET and index_search_requested(forwarded):
+        # The index module's search has no agent_scope filter; Agent actors
+        # must use ``search``, which binds their scope (audit run-1, 4.4).
+        print(
+            f"index --search is not available to --actor {args.actor}; use `memoryctl --actor {args.actor} search`",
+            file=sys.stderr,
+        )
+        return 2
+    elif command_name == "search" and args.actor in agent_hosts.AGENT_HOST_SET:
         try:
             forwarded = canonical_search_scope(forwarded, args.actor)
         except ValueError as exc:
@@ -1359,6 +1216,18 @@ def main() -> int:
             return 2
     env = os.environ.copy()
     env["MEMORY_ACTOR"] = args.actor
+    if task_seen_request is not None:
+        # The denominator and the child's objective observations must use the
+        # same authoritative identity even if an inherited override is stale.
+        env["AGENT_MEMORY_TASK_ID"] = task_seen_request[0]
+    elif pending_query:
+        # Do not create an invocation nonce or task_seen event just to inspect
+        # pending use. A real host session wins over inherited task overrides,
+        # exactly as invocation_task_id does for normal observed commands.
+        current_identity = host_session_id(args.actor) or os.environ.get("AGENT_MEMORY_TASK_ID", "").strip()
+        if current_identity.startswith("memoryctl-invocation-"):
+            current_identity = ""
+        env["AGENT_MEMORY_TASK_ID"] = current_identity
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
     command = _isolated_script_command(sys.executable, target, forwarded)

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
     RuntimeTransitionError,
     assert_runtime_maintenance_capability,
@@ -53,9 +54,12 @@ from agent_memory_claim import (
     active_claim_rows,
     all_active_claim_rows,
     complete_claim_paths,
+    DELETION_AUDIT_QUERY,
     finalize_closeout_batch,
     parse_deleted_observation,
     record_file_observations,
+    verified_deletion_audits,
+    verified_deletion_commit,
 )
 from agent_memory_safety import KNOWLEDGE_KINDS, SOURCE_CLASSES, assess_source, record_assessment
 from agent_memory_state import POSIX_PERMISSION_MODEL, secure_append_text, secure_sqlite_connect
@@ -247,7 +251,7 @@ def run_command(
 
 GIT_INDEX_LOCK_RETRY_SECONDS = 5.0
 GIT_INDEX_LOCK_RETRY_INTERVAL_SECONDS = 0.1
-GIT_INDEX_SYNC_DEADLINE_SECONDS = 8.0
+GIT_INDEX_SYNC_DEADLINE_SECONDS = 30.0
 GIT_INDEX_SYNC_MANIFEST_VERSION = 1
 GIT_INDEX_SYNC_RECOVERY_DIRECTORY = "agent-memory-closeout-recovery"
 
@@ -936,6 +940,16 @@ def reconcile_backend_status(
     return status
 
 
+def _unpack_search_memory_result(
+    result: tuple[Any, ...],
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    if len(result) == 2:
+        rows, warnings = result
+        return list(rows), list(warnings), {"sqlite": {"status": "ok"}}
+    rows, warnings, backend_status = result
+    return list(rows), list(warnings), dict(backend_status) if isinstance(backend_status, dict) else {}
+
+
 def search_memory(
     query: str,
     limit: int = 8,
@@ -945,46 +959,13 @@ def search_memory(
     app_id: str = "",
     agent_scope: str = "",
     project_id: str = "",
-    canonical_actor: str = "",
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-    if canonical_actor == "ailu":
-        # Ailu's raw Search CLI is intentionally disabled.  Confirmed Writer
-        # and Closeout code may use Canonical Retrieve's private in-process
-        # candidate lane, bound here to the exact Ailu app/project boundary.
-        import agent_memory_retrieve as memory_retrieve
-
-        exact_project = (project_id or current_project).strip()
-        try:
-            exact_app, exact_project = memory_retrieve.validate_ailu_scope_request(
-                app_id or memory_retrieve.AILU_APP_ID,
-                exact_project,
-            )
-            candidate_rows, warnings, namespace = memory_retrieve._run_candidate_search(
-                query,
-                limit,
-                actor="ailu",
-                app_id=exact_app,
-                project_id=exact_project,
-                semantic_mode=(
-                    memory_retrieve.memory_search.DEFAULT_SEMANTIC_MODE
-                    if SEMANTIC_ENABLED and not no_zvec
-                    else "off"
-                ),
-            )
-        except memory_retrieve.RetrievalProtocolError as exc:
-            warning = f"search failed: {exc.code}"
-            return [], [warning], failed_search_status(warning)
-        rows = [row.to_dict() for row in candidate_rows]
-        backend_status = reconcile_backend_status(
-            getattr(namespace, "_backend_status", {}),
-            ranking_version=str(getattr(namespace, "_effective_ranking_version", "") or ""),
-            process_ok=True,
-            rows=rows,
-            warnings=warnings,
-        )
-        return rows, warnings, backend_status
-
-    command = [PYTHON, str(SEARCH_SCRIPT), "--query-stdin", "--limit", str(limit), "--json"]
+    # Reconciliation must see every candidate up to the limit, including
+    # 用户记忆/, so duplicate detection covers the whole vault.
+    command = [
+        PYTHON, str(SEARCH_SCRIPT), "--query-stdin", "--limit", str(limit), "--json",
+        "--no-relevance-floor", "--include-user-memory",
+    ]
     if no_zvec:
         command.append("--no-zvec")
     if current_project.strip():
@@ -1210,12 +1191,15 @@ def run_prewrite(args: argparse.Namespace) -> dict[str, Any]:
             getattr(args, "current_project", ""),
         )
     search_query = reconcile_query_for_text(args.prewrite)
-    rows, warnings, backend_status = search_memory(
-        search_query,
-        limit=args.limit,
-        no_zvec=args.no_zvec,
-        current_project=inferred_project or getattr(args, "current_project", ""),
-        canonical_actor=str(getattr(args, "actor", "") or ""),
+    rows, warnings, backend_status = _unpack_search_memory_result(
+        search_memory(
+            search_query,
+            limit=args.limit,
+            no_zvec=args.no_zvec,
+            current_project=inferred_project or getattr(args, "current_project", ""),
+            # Same contract as the Write Gateway's prepare reconcile.
+            read_only=True,
+        )
     )
     sqlite_healthy = backend_status.get("sqlite", {}).get("status") == "ok"
     action, target, metrics = prewrite_recommendation(args.prewrite, rows)
@@ -1295,6 +1279,44 @@ def run_prewrite(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+# The semantic worker answers WORKER_BUSY (and its kin) immediately while a
+# peer's query or index refresh is in flight. A busy reconcile search turns the
+# whole closeout into a warning and skips the commit, leaving an applied write
+# stranded (2026-11-29 21:22). Retry only these fast "busy" answers, within a
+# small total wait, so the closeout budget is never at risk; timeouts and real
+# failures still surface on the first attempt.
+RECONCILE_BUSY_WARNING_MARKERS = (
+    "WORKER_BUSY",
+    "WORKER_CONNECT_BUSY",
+    "WORKER_RESPONSE_TIMEOUT",
+    "WORKER_REQUEST_EXPIRED",
+)
+RECONCILE_BUSY_RETRY_DELAYS = (3.0, 8.0, 15.0)
+
+
+def _search_warnings_busy(warnings: list[str]) -> bool:
+    return any(
+        marker in warning
+        for warning in warnings
+        for marker in RECONCILE_BUSY_WARNING_MARKERS
+    )
+
+
+def search_memory_retrying_busy(
+    query: str,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    **kwargs: Any,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    rows, warnings, backend_status = _unpack_search_memory_result(search_memory(query, **kwargs))
+    for delay in RECONCILE_BUSY_RETRY_DELAYS:
+        if not _search_warnings_busy(warnings):
+            break
+        sleep(delay)
+        rows, warnings, backend_status = _unpack_search_memory_result(search_memory(query, **kwargs))
+    return rows, warnings, backend_status
+
+
 def postwrite_reconcile(entries: list[GitEntry], args: argparse.Namespace) -> tuple[list[dict[str, Any]], list[str]]:
     warnings: list[str] = []
     findings: list[dict[str, Any]] = []
@@ -1313,7 +1335,10 @@ def postwrite_reconcile(entries: list[GitEntry], args: argparse.Namespace) -> tu
         query = reconcile_query_for_file(entry.path)
         if not query:
             continue
-        rows, search_warnings, backend_status = search_memory(
+        # Duplicate detection is not retrieval: logging it would attribute
+        # candidates the agent never saw to the writing task, and the shadow
+        # gate would then wait for a use declaration nobody can honestly make.
+        rows, search_warnings, backend_status = search_memory_retrying_busy(
             query,
             limit=max(args.limit, 8),
             no_zvec=args.no_zvec,
@@ -1321,8 +1346,7 @@ def postwrite_reconcile(entries: list[GitEntry], args: argparse.Namespace) -> tu
                 entry.path,
                 getattr(args, "current_project", ""),
             ),
-            read_only=bool(getattr(args, "dry_run", False)),
-            canonical_actor=str(getattr(args, "actor", "") or ""),
+            read_only=True,
         )
         warnings.extend(search_warnings)
         if backend_status.get("sqlite", {}).get("status") != "ok":
@@ -2199,7 +2223,7 @@ def recover_expired_governance_generated_index_transaction(
         raise GeneratedIndexCapabilityError(code)
 
     if (
-        actor not in {"codex", "claude"}
+        actor not in agent_hosts.AGENT_HOST_SET
         or not raw_session_id
         or re.fullmatch(r"[0-9a-f]{32}", str(intent_id)) is None
         or int(fencing_token) <= 0
@@ -4107,21 +4131,37 @@ def _current_index_matches_transaction(
     return all_target, all_base, hashlib.sha256(raw).hexdigest()
 
 
-def _validate_owned_worktree(transaction: dict[str, Any]) -> None:
+def _validate_owned_worktree(
+    transaction: dict[str, Any],
+    *,
+    allow_base: bool = False,
+    deadline: float | None = None,
+) -> None:
     for item in transaction["owned"]:
         repo_path = str(item["path"])
         _validate_owned_repo_path(repo_path)
         path = REPO_ROOT.joinpath(*Path(repo_path).parts)
         try:
             path.parent.resolve().relative_to(REPO_ROOT.resolve())
+        except (OSError, ValueError) as exc:
+            raise OSError("GIT_INDEX_OWNED_WORKTREE_DRIFT") from exc
+        base_entry = item.get("base")
+        if allow_base and base_entry is None and not path.exists() and not path.is_symlink():
+            continue
+        try:
             raw, _metadata = _read_regular_file(
                 path,
                 maximum_bytes=64 * 1024 * 1024,
             )
         except (OSError, ValueError) as exc:
             raise OSError("GIT_INDEX_OWNED_WORKTREE_DRIFT") from exc
-        if hashlib.sha256(raw).hexdigest() != str(item["raw_sha256"]):
-            raise OSError("GIT_INDEX_OWNED_WORKTREE_DRIFT")
+        actual_sha256 = hashlib.sha256(raw).hexdigest()
+        if actual_sha256 == str(item["raw_sha256"]):
+            continue
+        if allow_base and base_entry is not None:
+            if actual_sha256 == _git_blob_sha256(base_entry[1], deadline=deadline):
+                continue
+        raise OSError("GIT_INDEX_OWNED_WORKTREE_DRIFT")
 
 
 def _acquire_candidate_index_lock(
@@ -4664,6 +4704,7 @@ def recover_closeout_index_transactions() -> dict[str, Any]:
             "detail": "GIT_INDEX_RECOVERY_MANIFEST_LIMIT_EXCEEDED",
         }
     for manifest_path in pending_manifests:
+        deadline = time.monotonic() + max(GIT_INDEX_SYNC_DEADLINE_SECONDS, 0.01)
         transaction_id = manifest_path.name.split(".", 1)[0]
         candidate_hint = recovery_root / f"{transaction_id}.index"
         transaction: dict[str, Any] | None = None
@@ -4679,7 +4720,11 @@ def recover_closeout_index_transactions() -> dict[str, Any]:
             head_change = bool(transaction["manifest"].get("head_change"))
             if head_change and current_head == base_head:
                 candidate_path = Path(transaction["candidate_path"])
-                _validate_owned_worktree(transaction)
+                _validate_owned_worktree(
+                    transaction,
+                    allow_base=True,
+                    deadline=deadline,
+                )
                 _acquire_candidate_index_lock(
                     lock_path=layout["lock"],
                     candidate_path=candidate_path,
@@ -4696,7 +4741,11 @@ def recover_closeout_index_transactions() -> dict[str, Any]:
                         or _bounded_current_git_head(deadline) != base_head
                     ):
                         raise OSError("GIT_INDEX_HEAD_DRIFT")
-                    _validate_owned_worktree(transaction)
+                    _validate_owned_worktree(
+                        transaction,
+                        allow_base=True,
+                        deadline=deadline,
+                    )
                     all_target, _all_base, _digest = _current_index_matches_transaction(
                         transaction,
                         index_file=layout["index"],
@@ -5370,55 +5419,14 @@ def unobserved_history_entries(entries: list[GitEntry]) -> list[GitEntry]:
             rows = conn.execute("SELECT path, sha256 FROM memory_file_observations").fetchall()
             deletion_rows: list[tuple[Any, ...]] = []
             try:
-                deletion_rows = conn.execute(
-                    """
-                    SELECT path, sentinel, actor, user_authorized,
-                           deletion_commit, parent_commit, prior_sha256,
-                           trash_sha256, trash_path_sha256,
-                           evidence_ref_sha256, evidence_ref_length
-                    FROM memory_deletion_observations
-                    """
-                ).fetchall()
+                deletion_rows = conn.execute(DELETION_AUDIT_QUERY).fetchall()
             except sqlite3.Error:
                 # Older state databases legitimately predate deletion observations.
                 deletion_rows = []
     except (OSError, sqlite3.Error):
         return entries
     observed = {str(Path(str(path)).resolve()): str(digest) for path, digest in rows}
-    deletion_audits: dict[tuple[str, str], tuple[str, str]] = {}
-    for row in deletion_rows:
-        (
-            path,
-            sentinel,
-            actor,
-            user_authorized,
-            commit,
-            parent_commit,
-            prior_sha256,
-            trash_sha256,
-            trash_path_sha256,
-            evidence_ref_sha256,
-            evidence_ref_length,
-        ) = row
-        parsed = parse_deleted_observation(str(sentinel))
-        try:
-            authorized = int(user_authorized) == 1
-            evidence_length = int(evidence_ref_length)
-        except (TypeError, ValueError):
-            continue
-        if (
-            parsed is None
-            or str(actor) != "human"
-            or not authorized
-            or parsed != (str(commit), str(prior_sha256))
-            or str(trash_sha256) != str(prior_sha256)
-            or re.fullmatch(r"[0-9a-f]{40}", str(parent_commit)) is None
-            or re.fullmatch(r"[0-9a-f]{64}", str(trash_path_sha256)) is None
-            or re.fullmatch(r"[0-9a-f]{64}", str(evidence_ref_sha256)) is None
-            or not 0 < evidence_length <= 4096
-        ):
-            continue
-        deletion_audits[(str(Path(str(path)).resolve()), str(sentinel))] = parsed
+    deletion_audits = verified_deletion_audits(deletion_rows)
     pending: list[GitEntry] = []
     for entry in entries:
         resolved_path = str(entry.path.resolve())
@@ -5426,10 +5434,8 @@ def unobserved_history_entries(entries: list[GitEntry]) -> list[GitEntry]:
             digest = hashlib.sha256(entry.path.read_bytes()).hexdigest()
         except OSError:
             sentinel = observed.get(resolved_path, "")
-            parsed = parse_deleted_observation(sentinel)
-            audit = deletion_audits.get((resolved_path, sentinel))
-            if entry.is_deleted and parsed is not None and audit == parsed:
-                deletion_commit, _prior_sha256 = parsed
+            deletion_commit = verified_deletion_commit(resolved_path, sentinel, deletion_audits)
+            if entry.is_deleted and deletion_commit:
                 latest = run_command(
                     [
                         "git",
@@ -6124,6 +6130,11 @@ def run_closeout(args: argparse.Namespace) -> dict[str, Any]:
         claimed_elsewhere_entries = [
             entry for entry in excluded_entries if entry.path in all_claimed_paths
         ]
+        # An expired lease is deferred too: its exact bytes are already in
+        # HEAD with a clean worktree and index, so generating INDEX cannot
+        # publish anything uncommitted.  Refusing it froze every session's
+        # closeout until a maintenance recovery ran (2026-11-29, twice).  The
+        # expired write itself still only gets a receipt through recovery.
         deferred_committed_entries = [
             entry
             for entry in claimed_elsewhere_entries
@@ -6133,6 +6144,7 @@ def run_closeout(args: argparse.Namespace) -> dict[str, Any]:
                 claim_rows=active_rows,
                 current_head=git_head_before,
                 dirty_repo_paths=dirty_repo_paths,
+                allow_expired_for_maintenance=True,
             )
         ]
         deferred_repo_paths = {
@@ -7396,12 +7408,6 @@ def parse_args() -> argparse.Namespace:
     args.actor = normalized_actor(args.actor)
     if args.actor not in CLOSEOUT_ACTORS:
         parser.error(f"unsupported closeout actor: {args.actor}")
-    if args.actor == "ailu":
-        if args.session_id:
-            parser.error("ailu session id must be supplied through AGENT_MEMORY_SESSION_ID")
-        args.session_id = os.environ.get("AGENT_MEMORY_SESSION_ID", "").strip()
-        if not args.session_id:
-            parser.error("ailu closeout requires AGENT_MEMORY_SESSION_ID")
     if args.initial_generated_index_migration:
         if (
             args.actor != "migration"
@@ -7493,8 +7499,19 @@ def main() -> int:
             except TimeoutError as exc:
                 payload = {
                     "time": utc_now(), "mode": "closeout", "status": "error",
+                    "reason_code": "CLOSEOUT_LOCK_TIMEOUT",
                     "warnings": [], "advisories": [], "error": str(exc), "steps": {},
                 }
+                # A lost lock race used to leave no trace in closeout.jsonl,
+                # which made a written-but-unclosed file look unexplained.
+                if not args.dry_run:
+                    with contextlib.suppress(Exception):
+                        append_log({
+                            **payload,
+                            "actor": args.actor,
+                            "session_hash": session_hash(args.session_id) if args.session_id else "",
+                            "lock_timeout_seconds": args.lock_timeout,
+                        })
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

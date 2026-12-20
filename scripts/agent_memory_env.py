@@ -37,6 +37,7 @@ for _bootstrap_path, _bootstrap_kind in (
     if _bootstrap_kind == "file" and not stat.S_ISREG(_bootstrap_stat.st_mode):
         raise RuntimeError(f"RUNTIME_BOOTSTRAP_FILE_INVALID: {_bootstrap_path}")
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_state import (
     STATE_SCHEMA_VERSION,
     StateSecurityError,
@@ -49,7 +50,12 @@ from agent_memory_state import (
     secure_read_bytes_beneath,
     secure_sha256_beneath,
 )
-from agent_memory_host_automation import classify_claude_hooks
+from agent_memory_host_automation import (
+    antigravity_hook_documents,
+    classify_antigravity_hooks,
+    classify_claude_hooks,
+    classify_codex_hooks,
+)
 
 try:
     import tomllib
@@ -147,6 +153,22 @@ def config_path() -> Path:
 
 class RuntimeTransitionError(RuntimeError):
     """Raised when an interrupted runtime upgrade must fail closed."""
+
+
+class RuntimeStateBusyError(RuntimeTransitionError):
+    """A side-effect-free read met live WAL frames from a concurrent writer.
+
+    The runtime itself is fine; another process (Doctor, a peer write) holds
+    uncheckpointed state that an immutable snapshot must not ignore. It stays
+    a RuntimeTransitionError so every caller still fails closed, but callers
+    can name it as retryable instead of pointing the agent at ``migrate``.
+    """
+
+
+# Short, bounded waits for a concurrent writer's WAL to checkpoint before a
+# side-effect-free read reports STATE_SNAPSHOT_BUSY. Doctor can hold the WAL
+# for minutes, so this only absorbs brief peer writes.
+STATE_SNAPSHOT_BUSY_RETRY_DELAYS = (0.5, 1.0, 2.0, 3.0)
 
 
 def managed_python_launcher() -> Path:
@@ -416,7 +438,7 @@ def managed_config_integrity(marker: dict[str, Any]) -> dict[str, Any]:
         and gateway.get("mode") == "enforce"
         and gateway.get("writer_protocol_version") == 2
         and gateway.get("state_schema_required") == STATE_SCHEMA_VERSION
-        and gateway.get("canonical_actors") == ["codex", "claude", "ailu"]
+        and gateway.get("canonical_actors") == list(agent_hosts.CANONICAL_WRITER_ACTORS)
         and gateway.get("path_fencing") is True
         and gateway.get("claims_are_projection") is True
         and gateway.get("full_vault") is True
@@ -462,14 +484,56 @@ def managed_config_integrity(marker: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _attested_routes_healthy(
+    expected: dict[str, Any],
+    events: tuple[str, ...],
+    *,
+    managed_owner: bool = False,
+) -> bool:
+    """Return whether an attested host entry recorded healthy routes.
+
+    Current publications record ``semantic_routes`` (``{"events": ...}``).  A
+    legacy ready marker recorded ``classification`` as either the per-event
+    map (Claude) or one bare event result (Codex Stop); both stay accepted so
+    an existing installation upgrades in place.
+    """
+
+    routes = expected.get("semantic_routes", expected.get("classification"))
+    if isinstance(routes, dict) and isinstance(routes.get("events"), dict):
+        routes = routes["events"]
+    elif isinstance(routes, dict) and len(events) == 1 and "healthy" in routes:
+        routes = {events[0]: routes}
+    if not isinstance(routes, dict):
+        return False
+    for event in events:
+        detail = routes.get(event)
+        if not (
+            isinstance(detail, dict)
+            and detail.get("healthy") is True
+            and int(detail.get("canonical_count", 0)) == 1
+            and int(detail.get("legacy_count", 0)) == 0
+            and int(detail.get("ambiguous_count", 0)) == 0
+        ):
+            return False
+        if managed_owner and int(detail.get("managed_canonical_count", 0)) != 1:
+            return False
+    return True
+
+
 def managed_host_hook_integrity(marker: dict[str, Any]) -> dict[str, Any]:
-    """Verify managed Hook bytes and only the host settings they depend on.
+    """Verify each attested host still has exactly its managed routes.
+
+    Every host is checked semantically: the effective Agent Memory lifecycle
+    routes must be exactly the canonical ones, while unrelated Hooks, models,
+    permissions, and other settings in the same files may change freely.
 
     Codex rewrites ``config.toml`` for ordinary model, reasoning-effort, and
-    service-tier changes.  Binding Runtime readiness to that whole mutable file
-    disables memory even though the dedicated Hook is untouched.  The managed
-    contract only depends on ``features.hooks = true``; the exact Hook command
-    remains protected by the attested ``hooks.json`` digest.
+    service-tier changes, so only ``features.hooks = true`` is part of the
+    contract.  Codex ``hooks.json`` also carries unrelated user Hooks (for
+    example a prompt hint), so it is classified like Claude's settings rather
+    than pinned by a whole-file digest.  Antigravity's route lives in the
+    managed ``agent-memory`` plugin; every global hook document is scanned for
+    duplicates or disabled copies.
     """
 
     attestation = marker.get("preflight_attestation")
@@ -481,31 +545,46 @@ def managed_host_hook_integrity(marker: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "reason_code": "", "policy": policy}
     if policy != "required" or not isinstance(hooks.get("hosts"), list):
         return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
-    paths: list[tuple[Path, str]] = []
+    runtime_python = (
+        RUNTIME_ROOT / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else RUNTIME_ROOT / ".venv" / "bin" / "python"
+    )
     semantic_mismatches = 0
-    claude_semantic_fingerprints: list[str] = []
+    fingerprints: dict[str, list[str]] = {}
     for host in hooks["hosts"]:
+        expected = hooks.get(host) if isinstance(host, str) else None
+        if not isinstance(expected, dict):
+            return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
         if host == "codex":
-            expected = hooks.get("codex")
-            if not isinstance(expected, dict):
-                return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
-            # New publications state the semantic dependency explicitly.  A
-            # legacy ready marker is also safe to upgrade in place because its
+            # A legacy ready marker is safe to upgrade in place because its
             # preflight could only have been published after the same feature
-            # check and it carries the former whole-file digest.
+            # check; it carries the former whole-file config digest.
             if expected.get("config_hooks_enabled") is not True and not str(
                 expected.get("config_sha256", "")
             ):
                 return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
-            paths.append(
-                (Path.home() / ".codex" / "hooks.json", str(expected.get("hooks_sha256", "")))
-            )
-            config_path = Path.home() / ".codex" / "config.toml"
+            expected_ok = _attested_routes_healthy(expected, ("Stop",))
+            hooks_path = Path.home() / ".codex" / "hooks.json"
             try:
-                if config_path.is_symlink() or not config_path.is_file():
+                if hooks_path.is_symlink() or not hooks_path.is_file():
+                    raise ValueError("CODEX_HOOKS_UNSAFE")
+                hooks_payload = json.loads(hooks_path.read_text(encoding="utf-8-sig"))
+                live = classify_codex_hooks(
+                    hooks_payload.get("hooks") if isinstance(hooks_payload, dict) else None,
+                    runtime_python=runtime_python,
+                    runtime_root=RUNTIME_ROOT,
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                live = {"healthy": False, "semantic_fingerprint_sha256": ""}
+            if not expected_ok or live.get("healthy") is not True:
+                semantic_mismatches += 1
+            config_file = Path.home() / ".codex" / "config.toml"
+            try:
+                if config_file.is_symlink() or not config_file.is_file():
                     semantic_mismatches += 1
                 else:
-                    text = config_path.read_text(encoding="utf-8-sig")
+                    text = config_file.read_text(encoding="utf-8-sig")
                     payload = tomllib.loads(text) if tomllib is not None else parse_toml_fallback(text)
                     features = payload.get("features") if isinstance(payload, dict) else None
                     if not isinstance(features, dict) or features.get("hooks") is not True:
@@ -513,24 +592,8 @@ def managed_host_hook_integrity(marker: dict[str, Any]) -> dict[str, Any]:
             except (OSError, UnicodeDecodeError, ValueError):
                 semantic_mismatches += 1
         elif host == "claude":
-            expected = hooks.get("claude")
-            if not isinstance(expected, dict):
-                return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
-            expected_routes = expected.get("semantic_routes", expected.get("classification"))
-            if isinstance(expected_routes, dict) and isinstance(expected_routes.get("events"), dict):
-                expected_events = expected_routes["events"]
-            else:
-                expected_events = expected_routes
-            expected_semantically_healthy = bool(
-                isinstance(expected_events, dict)
-                and all(
-                    isinstance(expected_events.get(event), dict)
-                    and expected_events[event].get("healthy") is True
-                    and int(expected_events[event].get("canonical_count", 0)) == 1
-                    and int(expected_events[event].get("legacy_count", 0)) == 0
-                    and int(expected_events[event].get("ambiguous_count", 0)) == 0
-                    for event in ("SessionStart", "Stop", "SessionEnd")
-                )
+            expected_ok = _attested_routes_healthy(
+                expected, ("SessionStart", "Stop", "SessionEnd")
             )
             settings_path = Path.home() / ".claude" / "settings.json"
             try:
@@ -540,36 +603,35 @@ def managed_host_hook_integrity(marker: dict[str, Any]) -> dict[str, Any]:
                 live_hooks = settings_payload.get("hooks") if isinstance(settings_payload, dict) else None
                 live = classify_claude_hooks(
                     live_hooks,
-                    runtime_python=(
-                        RUNTIME_ROOT / ".venv" / "Scripts" / "python.exe"
-                        if os.name == "nt"
-                        else RUNTIME_ROOT / ".venv" / "bin" / "python"
-                    ),
+                    runtime_python=runtime_python,
                     runtime_root=RUNTIME_ROOT,
                 )
             except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                 live = {"healthy": False, "semantic_fingerprint_sha256": ""}
-            if not expected_semantically_healthy or live.get("healthy") is not True:
+            if not expected_ok or live.get("healthy") is not True:
                 semantic_mismatches += 1
-            claude_semantic_fingerprints.append(
-                str(live.get("semantic_fingerprint_sha256", ""))
-            )
+        elif host == "antigravity":
+            expected_ok = _attested_routes_healthy(expected, ("Stop",), managed_owner=True)
+            try:
+                live = classify_antigravity_hooks(
+                    antigravity_hook_documents(),
+                    runtime_python=runtime_python,
+                    runtime_root=RUNTIME_ROOT,
+                )
+            except (OSError, ValueError):
+                live = {"healthy": False, "semantic_fingerprint_sha256": ""}
+            if not expected_ok or live.get("healthy") is not True:
+                semantic_mismatches += 1
         else:
             return {"ok": False, "reason_code": "HOST_HOOK_ATTESTATION_INVALID"}
-    mismatched: list[str] = []
-    for path, expected in paths:
-        try:
-            if not expected or path.is_symlink() or not path.is_file() or _sha256_file(path) != expected:
-                mismatched.append(str(path))
-        except OSError:
-            mismatched.append(str(path))
-    mismatch_count = len(mismatched) + semantic_mismatches
+        fingerprints.setdefault(host, []).append(str(live.get("semantic_fingerprint_sha256", "")))
     return {
-        "ok": mismatch_count == 0,
-        "reason_code": "" if mismatch_count == 0 else "HOST_HOOK_ATTESTATION_MISMATCH",
+        "ok": semantic_mismatches == 0,
+        "reason_code": "" if semantic_mismatches == 0 else "HOST_HOOK_ATTESTATION_MISMATCH",
         "policy": policy,
-        "mismatched_count": mismatch_count,
-        "claude_semantic_fingerprints": claude_semantic_fingerprints,
+        "mismatched_count": semantic_mismatches,
+        "claude_semantic_fingerprints": fingerprints.get("claude", []),
+        "semantic_fingerprints": fingerprints,
     }
 
 
@@ -701,7 +763,7 @@ def runtime_transition_status(*, side_effect_free_state: bool = False) -> dict[s
         and manifest.get("runtime_api_version") == 2
         and manifest.get("writer_protocol_version") == 2
         and manifest.get("state_schema_required") == STATE_SCHEMA_VERSION
-        and manifest.get("canonical_actors") == ["codex", "claude", "ailu"]
+        and manifest.get("canonical_actors") == list(agent_hosts.CANONICAL_WRITER_ACTORS)
         and manifest.get("capabilities")
         == {"write_gateway": WRITE_GATEWAY_CAPABILITIES}
         and payload.get("bundle_sha256") == manifest.get("bundle_sha256")
@@ -775,6 +837,38 @@ def runtime_transition_status(*, side_effect_free_state: bool = False) -> dict[s
     }
 
 
+def _state_unreadable_only(status: dict[str, Any]) -> bool:
+    """True when the only blocker is a refused side-effect-free state read."""
+
+    if status.get("ready") or status.get("phase") not in {"ready", "source_checkout"}:
+        return False
+    for key in ("runtime_integrity", "config_integrity", "host_hook_integrity"):
+        part = status.get(key)
+        if isinstance(part, dict) and not part.get("ok"):
+            return False
+    state = status.get("state")
+    return (
+        isinstance(state, dict)
+        and state.get("reason_code") == "RUNTIME_STATE_UNREADABLE"
+        and state.get("detail") == "StateSecurityError"
+    )
+
+
+def _state_snapshot_busy(status: dict[str, Any]) -> bool:
+    """True when that refusal is explained by live WAL frames right now."""
+
+    if not _state_unreadable_only(status):
+        return False
+    raw_path = str((status.get("state") or {}).get("path") or "")
+    if not raw_path:
+        return False
+    try:
+        size = Path(f"{raw_path}-wal").lstat().st_size
+    except OSError:
+        return False
+    return size not in {0, 32}
+
+
 def assert_runtime_ready(
     command: str,
     *,
@@ -783,6 +877,14 @@ def assert_runtime_ready(
     status = runtime_transition_status(
         side_effect_free_state=side_effect_free_state,
     )
+    if side_effect_free_state:
+        # A concurrent writer's WAL makes the immutable snapshot refuse to
+        # read. Give a brief peer write the chance to checkpoint first.
+        for delay in STATE_SNAPSHOT_BUSY_RETRY_DELAYS:
+            if not _state_unreadable_only(status):
+                break
+            time.sleep(delay)
+            status = runtime_transition_status(side_effect_free_state=True)
     if status["ready"] or command in {
         "version",
         "migrate",
@@ -799,6 +901,23 @@ def assert_runtime_ready(
     # migrator supplied the short-lived parent-bound capability above.
     if command == "doctor":
         return status
+    # Human-declared observability labels remain available during a managed
+    # upgrade transition when the installed bundle itself is intact, so an
+    # operator can adjudicate historical use-ledger blockers without weakening
+    # publish-ready Doctor checks.
+    if (
+        command == "observe-human-label"
+        and status.get("managed") is True
+        and status.get("phase") in {"preflight", "state_migration_required"}
+        and managed_runtime_integrity().get("ok") is True
+    ):
+        return status
+    if side_effect_free_state and _state_snapshot_busy(status):
+        raise RuntimeStateBusyError(
+            "STATE_SNAPSHOT_BUSY: another process (Doctor or a memory write) is "
+            "writing Agent Memory state; this is not a fault, retry in a minute "
+            "and do not run migrate"
+        )
     raise RuntimeTransitionError(
         f"RUNTIME_TRANSITION_INCOMPLETE: runtime phase={status['phase']}; "
         "run memoryctl migrate plan/init/apply/verify or restore the previous runtime snapshot"

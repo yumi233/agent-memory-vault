@@ -8,6 +8,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import RuntimeTransitionError, assert_runtime_ready
 from agent_memory_observability import record_task_seen
 
@@ -48,7 +49,11 @@ def main() -> int:
         with env_file.open("a", encoding="utf-8") as handle:
             handle.write(f"export AGENT_MEMORY_SESSION_ID={shlex.quote(session_id)}\n")
             handle.write(f"export CLAUDE_SESSION_ID={shlex.quote(session_id)}\n")
-            handle.write("unset CODEX_THREAD_ID\n")
+            # One shell carries one host identity: clear every other
+            # host's native session variable.
+            for key in agent_hosts.HOST_NATIVE_SESSION_ENV_KEYS:
+                if key not in agent_hosts.SESSION_ENV_KEYS["claude"]:
+                    handle.write(f"unset {key}\n")
     except OSError as exc:
         print(f"agent memory session bridge failed: {exc}", file=sys.stderr)
         return 1

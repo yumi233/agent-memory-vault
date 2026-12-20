@@ -30,7 +30,7 @@ from tests.state_fixture import initialize_full_state
 def markdown(
     name: str,
     *,
-    app_id: str = "ailu",
+    app_id: str = "studio",
     project_id: str = "global",
     status: str = "active",
     agent_scope: str = "shared",
@@ -70,6 +70,11 @@ def markdown(
         "## 历史\n\n"
         "This must not be preferred.\n"
     )
+
+
+def recent_verified_at() -> str:
+    """Return a verification date well inside the inferred 90-day project review window."""
+    return (dt.date.today() - dt.timedelta(days=7)).isoformat()
 
 
 class MarkdownFixtureTests(unittest.TestCase):
@@ -167,35 +172,32 @@ class TempVault:
         self,
         *,
         wrapper: bool = True,
-        project_id: str = "ailu",
+        project_id: str = "studio",
         **overrides: object,
     ) -> subprocess.CompletedProcess[str]:
         command = (
-            [str(SCRIPTS / "memoryctl")]
+            [str(SCRIPTS / "memoryctl"), "--actor", "codex", "retrieve"]
             if wrapper
-            else [sys.executable, str(SCRIPTS / "agent_memory_retrieve.py")]
+            else [sys.executable, str(SCRIPTS / "agent_memory_retrieve.py"), "--actor", "codex"]
         )
-        if wrapper:
-            command.extend(["--actor", "ailu", "retrieve"])
-        else:
-            command.extend(["--actor", "ailu"])
-        command.append("--json")
-        request: dict[str, object] = {
-            "schema_version": 2,
+        options: dict[str, object] = {
             "query": "retrievalprobe",
-            "app_id": "ailu",
+            "app_id": "studio",
             "semantic_mode": "off",
             "max_results": 20,
         }
         if project_id:
-            request["project_id"] = project_id
-        request.update(overrides)
+            options["current_project"] = project_id
+        options.update(overrides)
+        command.append(str(options.pop("query")))
+        for key, value in options.items():
+            command.extend([f"--{key.replace('_', '-')}", str(value)])
+        command.append("--json")
         return subprocess.run(
             command,
             cwd=REPO_ROOT,
             env=self.env,
             text=True,
-            input=json.dumps(request, ensure_ascii=False),
             capture_output=True,
             timeout=60,
             check=False,
@@ -257,7 +259,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
             )
             alias_text = (
                 template_path.read_text(encoding="utf-8")
-                .replace("{{APP_ID}}", "ailu")
+                .replace("{{APP_ID}}", "studio")
                 .replace("{{USER_ID}}", "test-user")
                 .replace("{{AGENT_ID}}", "shared")
             )
@@ -275,7 +277,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
             for index in range(8):
                 fixture.write(
                     f"项目/distractor-{index}.md",
-                    markdown(f"Codex workflow {index}", project_id="ailu", extra="普通工作流参考"),
+                    markdown(f"Codex workflow {index}", project_id="studio", extra="普通工作流参考"),
                 )
             fixture.init_git()
             fixture.index()
@@ -400,7 +402,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
                 "---\n"
                 "memory_type: project\n"
                 "track: project\n"
-                "app_id: ailu\n"
+                "app_id: studio\n"
                 "project_id: outline-project\n"
                 "status: active\n"
                 "agent_scope: shared\n"
@@ -522,7 +524,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
                     "---\n"
                     "memory_type: project\n"
                     "track: project\n"
-                    "app_id: ailu\n"
+                    "app_id: studio\n"
                     "project_id: outline-project\n"
                     "status: active\n"
                     "agent_scope: shared\n"
@@ -564,17 +566,17 @@ class RetrievalIntegrationTests(unittest.TestCase):
     def test_current_markdown_frontmatter_is_authoritative_and_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             fixture = TempVault(Path(raw_root))
-            verified_at = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+            verified_at = recent_verified_at()
             fixture.write("项目/global.md", markdown("global", project_id="global"))
             fixture.write("项目/unscoped.md", markdown("unscoped", project_id=""))
             fixture.write(
                 "项目/current.md",
-                markdown("current", project_id="ailu", verified_at=verified_at),
+                markdown("current", project_id="studio", verified_at=verified_at),
             )
             fixture.write("项目/other.md", markdown("other", project_id="other-project"))
             fixture.write("项目/app.md", markdown("app", app_id="other-app"))
             fixture.write("项目/inactive.md", markdown("inactive", status="outdated"))
-            fixture.write("项目/private.md", markdown("private", agent_scope="codex"))
+            fixture.write("项目/private.md", markdown("private", agent_scope="claude"))
             expected_head = fixture.init_git()
             fixture.index()
 
@@ -584,26 +586,37 @@ class RetrievalIntegrationTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["git_head"], expected_head)
             by_path = {item["relative_path"]: item for item in payload["results"]}
-            self.assertEqual(set(by_path), {"项目/current.md"})
+            # Hosts read the current project plus explicitly global content;
+            # other projects, other apps, inactive rows and another host's
+            # private scope stay out.
+            self.assertEqual(set(by_path), {"项目/current.md", "项目/global.md"})
             self.assertEqual(by_path["项目/current.md"]["policy"]["scope_status"], "current_project")
             self.assertTrue(by_path["项目/current.md"]["can_authorize_action"])
             self.assertEqual(by_path["项目/current.md"]["verified_at"], verified_at)
             self.assertEqual(by_path["项目/current.md"]["excerpt"], "current canonical summary")
             self.assertNotIn("This must not be preferred", completed.stdout)
-            missing_scope = fixture.run_retrieve(project_id="")
-            self.assertEqual(missing_scope.returncode, 2)
-            self.assertEqual(json.loads(missing_scope.stdout)["error"]["code"], "PROJECT_ID_REQUIRED")
+            without_project = fixture.run_retrieve(project_id="")
+            self.assertEqual(without_project.returncode, 0, without_project.stdout + without_project.stderr)
+            unscoped_paths = {
+                item["relative_path"] for item in json.loads(without_project.stdout)["results"]
+            }
+            self.assertTrue(
+                unscoped_paths.isdisjoint(
+                    {"项目/app.md", "项目/inactive.md", "项目/private.md"}
+                ),
+                unscoped_paths,
+            )
 
     def test_stale_index_candidate_is_revalidated_and_hash_uses_current_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             fixture = TempVault(Path(raw_root))
-            stale = fixture.write("项目/stale.md", markdown("indexed", project_id="ailu"))
-            current = fixture.write("项目/current.md", markdown("before", project_id="ailu"))
+            stale = fixture.write("项目/stale.md", markdown("indexed", project_id="studio"))
+            current = fixture.write("项目/current.md", markdown("before", project_id="studio"))
             fixture.init_git()
             fixture.index()
 
-            stale.write_text(markdown("stale", project_id="ailu", status="outdated"), encoding="utf-8")
-            current.write_text(markdown("after", project_id="ailu", extra="fresh"), encoding="utf-8")
+            stale.write_text(markdown("stale", project_id="studio", status="outdated"), encoding="utf-8")
+            current.write_text(markdown("after", project_id="studio", extra="fresh"), encoding="utf-8")
             expected_hash = hashlib.sha256(current.read_bytes()).hexdigest()
 
             completed = fixture.run_retrieve()
@@ -624,8 +637,8 @@ class RetrievalIntegrationTests(unittest.TestCase):
     def test_hash_query_git_order_and_privacy_safe_search_telemetry_are_stable(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             fixture = TempVault(Path(raw_root))
-            first = fixture.write("项目/a.md", markdown("alpha", project_id="ailu"))
-            second = fixture.write("项目/b.md", markdown("beta", project_id="ailu"))
+            first = fixture.write("项目/a.md", markdown("alpha", project_id="studio"))
+            second = fixture.write("项目/b.md", markdown("beta", project_id="studio"))
             expected_head = fixture.init_git()
             fixture.index()
             vault_before = {
@@ -701,7 +714,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
             fixture.write(
                 "项目/bad.md",
                 b"---\nmemory_type: project\ntrack: project\n"
-                b"app_id: ailu\nproject_id: global\n"
+                b"app_id: studio\nproject_id: global\n"
                 b"agent_scope: shared\nstatus: active\n---\nretrievalprobe\xff\n",
             )
             fixture.write("项目/big.md", markdown("big", extra="x" * 5000))
@@ -725,7 +738,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
             fixture = TempVault(Path(raw_root))
             fixture.write(
                 "项目/expired.md",
-                markdown("expired", project_id="ailu", valid_until="2020-01-01"),
+                markdown("expired", project_id="studio", valid_until="2020-01-01"),
             )
             fixture.init_git()
             fixture.index()
@@ -765,11 +778,11 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             first = project / "first.md"
             second = project / "second.md"
             first.write_text(
-                markdown("first", project_id="ailu", memory_id=memory_id),
+                markdown("first", project_id="studio", memory_id=memory_id),
                 encoding="utf-8",
             )
             second.write_text(
-                markdown("second", project_id="ailu", memory_id=memory_id),
+                markdown("second", project_id="studio", memory_id=memory_id),
                 encoding="utf-8",
             )
             payload = self.run_direct(
@@ -793,7 +806,7 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             project.mkdir(parents=True)
             target = project / "current.md"
             target.write_text(
-                markdown("current", project_id="ailu", memory_id="a" * 64),
+                markdown("current", project_id="studio", memory_id="a" * 64),
                 encoding="utf-8",
             )
             payload = self.run_direct(
@@ -816,6 +829,7 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
                 markdown(
                     "incomplete",
                     project_id="global",
+                    verified_at=recent_verified_at(),
                     verification_mode="structural",
                 ),
                 encoding="utf-8",
@@ -1428,7 +1442,12 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             project.mkdir(parents=True)
             target = project / "current.md"
             target.write_text(
-                markdown("current", app_id="", project_id="project-a"),
+                markdown(
+                    "current",
+                    app_id="",
+                    project_id="project-a",
+                    verified_at=recent_verified_at(),
+                ),
                 encoding="utf-8",
             )
             payload = self.run_direct(
@@ -1554,80 +1573,12 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             self.assertTrue(ordinary["observation"]["automatic"])
             self.assertFalse(ordinary["observation"]["synthetic_benchmark"])
 
-    def test_ailu_scope_request_requires_fixed_app_and_safe_project(self) -> None:
-        for app_id, project_id, reason in (
-            ("", "", "APP_ID_REQUIRED"),
-            ("other-app", "", "APP_ID_UNSUPPORTED"),
-            ("ailu", "", "PROJECT_ID_REQUIRED"),
-            ("ailu", "one,two", "PROJECT_ID_INVALID"),
-        ):
-            with self.subTest(reason=reason):
-                with self.assertRaises(retrieve.RetrievalProtocolError) as raised:
-                    retrieve.validate_ailu_scope_request(app_id, project_id)
-                self.assertEqual(raised.exception.code, reason)
-
-    def test_ailu_cli_rejects_private_query_in_argv(self) -> None:
-        private_query = "private-query-must-not-reach-child-94731"
-        completed = subprocess.run(
-            [
-                str(SCRIPTS / "memoryctl"),
-                "--actor",
-                "ailu",
-                "retrieve",
-                private_query,
-            ],
-            cwd=REPO_ROOT,
-            text=True,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(completed.returncode, 2)
-        self.assertNotIn(private_query, completed.stdout + completed.stderr)
-
-    def test_ailu_actor_is_accepted_without_inheriting_codex_session(self) -> None:
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "agent_memory_claim.py",
-                "--actor",
-                "ailu",
-                "--session-id",
-                "plugin-session",
-                "list",
-            ],
-        ):
-            self.assertEqual(memory_claim.parse_args().actor, "ailu")
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "agent_memory_intent.py",
-                "--actor",
-                "ailu",
-                "--session-id",
-                "plugin-session",
-                "show",
-                "--intent-id",
-                "example",
-            ],
-        ):
-            self.assertEqual(memory_intent.parse_args().actor, "ailu")
-        with mock.patch.dict(
-            os.environ,
-            {"CODEX_THREAD_ID": "outer-codex-session"},
-            clear=False,
-        ):
-            os.environ.pop("AGENT_MEMORY_SESSION_ID", None)
-            self.assertEqual(memory_intent._session_value("", "ailu"), "")
-
     def run_direct(self, vault: Path, candidates: list[retrieve.Candidate], **overrides: object) -> dict[str, object]:
         resolved_vault = vault.resolve()
         defaults: dict[str, object] = {
-            "actor": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "actor": "codex",
+            "app_id": "studio",
+            "project_id": "studio",
             "query": "retrievalprobe",
             "max_results": 20,
             "max_file_bytes": 4096,
@@ -1754,7 +1705,7 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
                         "---\n"
                         f"memory_id: {'a' * 64}\n"
                         "memory_type: fact\ntrack: project\n"
-                        "app_id: ailu\nproject_id: ailu\nagent_scope: shared\n"
+                        "app_id: studio\nproject_id: studio\nagent_scope: shared\n"
                         "status: active\nreview_after_days: 90\n"
                         f"{key}: {values[0]}\n{key}: {values[1]}\n"
                         "---\n# Duplicate\n\nretrievalprobe\n",
@@ -1790,7 +1741,7 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
                 encoding="utf-8",
             )
             current_file.write_text(
-                markdown("current", project_id="ailu"),
+                markdown("current", project_id="studio"),
                 encoding="utf-8",
             )
             payload = self.run_direct(
@@ -2002,7 +1953,12 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             project.mkdir(parents=True)
             target = project / "historical.md"
             target.write_text(
-                markdown("historical", app_id="", project_id="global"),
+                markdown(
+                    "historical",
+                    app_id="",
+                    project_id="global",
+                    verified_at=recent_verified_at(),
+                ),
                 encoding="utf-8",
             )
             candidate = retrieve.Candidate(str(target), "项目/historical.md", 1)

@@ -19,8 +19,8 @@ import agent_memory_write as writer
 class WriterHostScopeTests(unittest.TestCase):
     @staticmethod
     def markdown(*, actor: str, agent_scope: str) -> str:
-        app_id = "ailu" if actor == "ailu" else "agent-memory"
-        project_id = "ailu" if actor == "ailu" else "agent-memory-vault"
+        app_id = "agent-memory"
+        project_id = "agent-memory-vault"
         return (
             "---\n"
             "memory_type: workflow\n"
@@ -34,8 +34,8 @@ class WriterHostScopeTests(unittest.TestCase):
         )
 
     def validate(self, *, actor: str, agent_scope: str, explicit: bool) -> dict[str, object]:
-        app_id = "ailu" if actor == "ailu" else "agent-memory"
-        project_id = "ailu" if actor == "ailu" else "agent-memory-vault"
+        app_id = "agent-memory"
+        project_id = "agent-memory-vault"
         path = intent.VAULT_ROOT / "工作流" / "ScopeProbe.md"
         with mock.patch.object(writer, "ACTOR", actor):
             return writer._validate_writer_markdown(
@@ -47,14 +47,14 @@ class WriterHostScopeTests(unittest.TestCase):
             )
 
     def test_shared_scope_is_readable_and_writable_by_every_supported_actor(self) -> None:
-        for actor in ("codex", "claude", "ailu"):
+        for actor in ("codex", "claude", "antigravity"):
             for explicit in (False, True):
                 with self.subTest(actor=actor, explicit=explicit):
                     metadata = self.validate(actor=actor, agent_scope="shared", explicit=explicit)
                     self.assertEqual(metadata["agent_scope"], "shared")
 
-    def test_codex_and_claude_can_read_and_write_their_own_host_scope(self) -> None:
-        for actor in ("codex", "claude"):
+    def test_every_host_can_read_and_write_its_own_host_scope(self) -> None:
+        for actor in ("codex", "claude", "antigravity"):
             for explicit in (False, True):
                 with self.subTest(actor=actor, explicit=explicit):
                     metadata = self.validate(actor=actor, agent_scope=actor, explicit=explicit)
@@ -141,7 +141,7 @@ class WriterHostScopeTests(unittest.TestCase):
             "AGENT_SCOPE_MISMATCH",
         )
 
-    def test_governance_apply_replay_cannot_bypass_host_or_ailu_scope(self) -> None:
+    def test_governance_apply_replay_cannot_bypass_host_scope(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             vault = Path(raw).resolve()
             relative_path = "工作流/ClaudePrivate.md"
@@ -208,99 +208,6 @@ class WriterHostScopeTests(unittest.TestCase):
                             raw_session_id="scope-session",
                         )
 
-            ailu_relative_path = "工作流/AiluShared.md"
-            ailu_path = vault / ailu_relative_path
-            ailu_memory_id = writer.memory_index.memory_identity(
-                ailu_relative_path,
-                {},
-            )[0]
-            ailu_target = intent.CanonicalTarget(
-                path=ailu_path,
-                rel_path=ailu_relative_path,
-                target_key="a" * 64,
-            )
-            for operation, status in (
-                ("governance_migration", "active"),
-                ("status_transition", "pending_verification"),
-            ):
-                with self.subTest(actor="ailu", operation=operation):
-                    ailu_proposal = (
-                        "---\n"
-                        f"memory_id: {ailu_memory_id}\n"
-                        "memory_type: workflow\n"
-                        "track: workflow\n"
-                        "project_id: ailu\n"
-                        "app_id: ailu\n"
-                        "agent_scope: shared\n"
-                        f"status: {status}\n"
-                        "temporal_policy: reviewable\n"
-                        "review_after_days: 90\n"
-                        "risk_class: ordinary\n"
-                        "---\n\n"
-                        "# Ailu shared memory\n"
-                    )
-                    ailu_path.write_text(ailu_proposal, encoding="utf-8")
-                    ailu_digest = intent.content_hashes(
-                        ailu_proposal.encode("utf-8")
-                    )
-                    ailu_intent = {
-                        "intent_id": proposal_id,
-                        "fencing_token": 7,
-                        "reconcile_action": "UPDATE",
-                        "operation": operation,
-                        "target_status": (
-                            "pending_verification"
-                            if operation == "status_transition"
-                            else ""
-                        ),
-                        "status": "bound",
-                        "target_key": ailu_target.target_key,
-                        "scope_app_id": "ailu",
-                        "scope_project_id": "ailu",
-                        "proposal_raw_sha256": ailu_digest.raw_sha256,
-                        "proposal_canonical_sha256": (
-                            ailu_digest.canonical_sha256
-                        ),
-                    }
-                    ailu_apply_request = {
-                        "proposal_id": proposal_id,
-                        "fencing_token": 7,
-                        "target_relative_path": ailu_relative_path,
-                        "proposal_markdown": ailu_proposal,
-                        "proposal_raw_sha256": ailu_digest.raw_sha256,
-                        "proposal_canonical_sha256": (
-                            ailu_digest.canonical_sha256
-                        ),
-                    }
-                    with mock.patch.object(
-                        writer,
-                        "ACTOR",
-                        "ailu",
-                    ), mock.patch.object(
-                        writer,
-                        "_formal_target",
-                        return_value=ailu_target,
-                    ), mock.patch.object(
-                        writer,
-                        "_authorized_intent",
-                        return_value=ailu_intent,
-                    ), mock.patch.object(
-                        writer,
-                        "_intent_scope_binding",
-                        wraps=writer._intent_scope_binding,
-                    ) as scope_binding:
-                        with self.assertRaises(
-                            writer.MemoryWriteError
-                        ) as ailu_blocked:
-                            writer._apply_locked(
-                                ailu_apply_request,
-                                raw_session_id="scope-session",
-                            )
-                    self.assertEqual(
-                        ailu_blocked.exception.reason_code,
-                        "STATUS_TRANSITION_FORBIDDEN",
-                    )
-                    scope_binding.assert_not_called()
             codex_proposal = proposal.replace(
                 "agent_scope: claude",
                 "agent_scope: codex",
@@ -352,18 +259,11 @@ class WriterHostScopeTests(unittest.TestCase):
             "AGENT_SCOPE_MISMATCH",
         )
 
-    def test_ailu_remains_confined_to_shared_scope(self) -> None:
-        for forbidden_scope in ("ailu", "codex", "claude"):
-            for explicit in (False, True):
-                with self.subTest(forbidden_scope=forbidden_scope, explicit=explicit):
-                    with self.assertRaises(writer.MemoryWriteError) as raised:
-                        self.validate(actor="ailu", agent_scope=forbidden_scope, explicit=explicit)
-                    self.assertEqual(raised.exception.reason_code, "AGENT_SCOPE_MISMATCH")
-
     def test_reconciliation_search_includes_shared_and_self_only_for_host_actors(self) -> None:
         self.assertEqual(writer._reconciliation_agent_scope("codex"), "codex")
         self.assertEqual(writer._reconciliation_agent_scope("claude"), "claude")
-        self.assertEqual(writer._reconciliation_agent_scope("ailu"), "shared")
+        self.assertEqual(writer._reconciliation_agent_scope("antigravity"), "antigravity")
+        self.assertEqual(writer._reconciliation_agent_scope("human"), "shared")
 
     def test_completed_non_sensitive_apply_needs_no_new_confirmation_but_pending_does(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import assert_runtime_ready, env_value, expand_path
 from agent_memory_lock import try_lock, unlock
 import agent_memory_intent as write_intent
@@ -42,10 +43,10 @@ DELETION_OBSERVATION_LOCK = CONFIG_ROOT / "locks" / "closeout.lock"
 ACTOR_SESSION_ENV_KEYS = {
     "codex": ("AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID"),
     "claude": ("AGENT_MEMORY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"),
+    "antigravity": agent_hosts.SESSION_ENV_KEYS["antigravity"],
     "human": ("AGENT_MEMORY_SESSION_ID",),
     "migration": ("AGENT_MEMORY_SESSION_ID",),
     "test": ("AGENT_MEMORY_SESSION_ID",),
-    "ailu": ("AGENT_MEMORY_SESSION_ID",),
 }
 
 
@@ -83,6 +84,77 @@ def parse_deleted_observation(value: str) -> tuple[str, str] | None:
     if match is None:
         return None
     return match.group(1), match.group(2)
+
+
+DELETION_AUDIT_QUERY = """
+    SELECT path, sentinel, actor, user_authorized,
+           deletion_commit, parent_commit, prior_sha256,
+           trash_sha256, trash_path_sha256,
+           evidence_ref_sha256, evidence_ref_length
+    FROM memory_deletion_observations
+"""
+
+
+def verified_deletion_audits(rows: Any) -> dict[tuple[str, str], tuple[str, str]]:
+    """Map ``(resolved path, sentinel)`` to its parsed deletion for valid audit rows.
+
+    Closeout and the Stop hook share this so a registered, human-authorized
+    deletion counts as observed in both places.  Rows from
+    ``DELETION_AUDIT_QUERY`` that fail any check are ignored, never trusted.
+    """
+
+    audits: dict[tuple[str, str], tuple[str, str]] = {}
+    for row in rows:
+        (
+            path,
+            sentinel,
+            actor,
+            user_authorized,
+            commit,
+            parent_commit,
+            prior_sha256,
+            trash_sha256,
+            trash_path_sha256,
+            evidence_ref_sha256,
+            evidence_ref_length,
+        ) = row
+        parsed = parse_deleted_observation(str(sentinel))
+        try:
+            authorized = int(user_authorized) == 1
+            evidence_length = int(evidence_ref_length)
+        except (TypeError, ValueError):
+            continue
+        if (
+            parsed is None
+            or str(actor) != "human"
+            or not authorized
+            or parsed != (str(commit), str(prior_sha256))
+            or str(trash_sha256) != str(prior_sha256)
+            or re.fullmatch(r"[0-9a-f]{40}", str(parent_commit)) is None
+            or re.fullmatch(r"[0-9a-f]{64}", str(trash_path_sha256)) is None
+            or re.fullmatch(r"[0-9a-f]{64}", str(evidence_ref_sha256)) is None
+            or not 0 < evidence_length <= 4096
+        ):
+            continue
+        audits[(str(Path(str(path)).resolve()), str(sentinel))] = parsed
+    return audits
+
+
+def verified_deletion_commit(
+    resolved_path: str,
+    sentinel: str,
+    audits: dict[tuple[str, str], tuple[str, str]],
+) -> str:
+    """Return the audited deletion commit for an observation, or ``""``.
+
+    The caller must still prove the file is absent and that this commit is the
+    latest one touching the path; a later re-add makes the observation stale.
+    """
+
+    parsed = parse_deleted_observation(sentinel)
+    if parsed is None or audits.get((resolved_path, sentinel)) != parsed:
+        return ""
+    return parsed[0]
 
 
 def session_value(explicit: str = "", actor: str = "codex") -> str:
@@ -903,7 +975,7 @@ def validate_committed_observation(
     exact_intent = (
         str(intent.get("target_rel_path", "")) == rel_path
         and str(intent.get("target_key", "")) == target_key
-        and historical_actor in {"codex", "claude"}
+        and historical_actor in agent_hosts.AGENT_HOST_SET
         and re.fullmatch(r"[0-9a-f]{16}", historical_session) is not None
         and str(intent.get("status", "")) == "expired"
         and str(intent.get("reason_code", "")) == "INTENT_EXPIRED"
@@ -2073,7 +2145,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Track per-session ownership of shared memory files.")
     parser.add_argument(
         "--actor",
-        choices=("codex", "claude", "human", "migration", "test", "ailu"),
+        choices=agent_hosts.ALL_ACTORS,
         default="codex",
     )
     parser.add_argument("--session-id", default="")

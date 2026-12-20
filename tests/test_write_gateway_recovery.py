@@ -17,7 +17,7 @@ SCRIPTS = REPO_ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from tests.test_studio_memory_write import AiluWriteSandbox, MEMORYCTL, run
+from tests.test_studio_memory_write import GatewayWriteSandbox, MEMORYCTL, run
 import agent_memory_claim as memory_claim
 import agent_memory_intent as intent
 import agent_memory_write as writer
@@ -37,7 +37,7 @@ def git(root: Path, *args: str) -> str:
 
 class CommittedContentUpdateRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.box = AiluWriteSandbox()
+        self.box = GatewayWriteSandbox()
         self.root = self.box.root
         self.repo = self.box.git_root
         self.vault = self.box.vault
@@ -105,10 +105,11 @@ class CommittedContentUpdateRecoveryTests(unittest.TestCase):
         memory_id: str,
         action_sensitive: bool = False,
     ) -> str:
-        today = dt.date.today().isoformat()
+        today = dt.date.today()
+        verified_at = (today - dt.timedelta(days=7)).isoformat()
         fact_fields = (
             "fact_key: recovery.add\n"
-            f"valid_from: {today}\n"
+            f"valid_from: {(today - dt.timedelta(days=30)).isoformat()}\n"
             if action_sensitive
             else ""
         )
@@ -126,7 +127,7 @@ class CommittedContentUpdateRecoveryTests(unittest.TestCase):
             "sensitivity: normal\n"
             f"risk_class: {'action_sensitive' if action_sensitive else 'ordinary'}\n"
             "temporal_policy: reviewable\n"
-            f"verified_at: {today}\n"
+            f"verified_at: {verified_at}\n"
             "review_after_days: 90\n"
             f"{fact_fields}"
             "---\n\n"

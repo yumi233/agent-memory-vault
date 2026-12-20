@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
     RuntimeTransitionError,
     assert_runtime_ready,
@@ -33,7 +34,9 @@ from agent_memory_host_automation import (
     AUDIT_LAUNCHAGENT_LABEL_PATTERN,
     DEFAULT_AUDIT_LAUNCHAGENT_LABEL,
     LaunchAgentSpec,
+    antigravity_hook_documents,
     audit_scheduler_health,
+    classify_antigravity_hooks,
     classify_claude_hooks,
     classify_hook_event,
     codex_stop_hook_spec,
@@ -60,7 +63,7 @@ import install_runtime as runtime_installer
 VERSION = "2.7"
 STATE_SCHEMA_REQUIRED = STATE_SCHEMA_VERSION
 WRITER_PROTOCOL_REQUIRED = 2
-CANONICAL_WRITER_ACTORS = ("codex", "claude", "ailu")
+CANONICAL_WRITER_ACTORS = agent_hosts.CANONICAL_WRITER_ACTORS
 SUPPORTED_LEDGER_ACTORS = (*CANONICAL_WRITER_ACTORS, "human", "migration", "test")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VAULT_ROOT = expand_path(env_value("ROOT", str(REPO_ROOT / "templates" / "vault"))).resolve()
@@ -153,6 +156,7 @@ REQUIRED_RUNTIME_FILES = (
     "agent_memory_state.py",
     "agent_memory_stop_hook.py",
     "agent_memory_host_automation.py",
+    "agent_memory_hosts.py",
     "agent_memory_generated_index_capability.py",
     "agent_memory_confirmation_capability.py",
     "agent_memory_env.py",
@@ -163,7 +167,7 @@ REQUIRED_RUNTIME_FILES = (
     "memoryctl",
 )
 SCOPE_REQUIRED_KEYS = ("status", "agent_scope", "app_id", "project_id")
-VALID_AGENT_SCOPES = {"shared", "codex", "claude"}
+VALID_AGENT_SCOPES = set(agent_hosts.AGENT_SCOPES)
 
 
 def utc_now() -> str:
@@ -1548,6 +1552,30 @@ def codex_hook_semantics(hooks: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     }
 
 
+def antigravity_hook_semantics() -> tuple[bool, dict[str, Any]]:
+    """Classify every global Antigravity hook document without side effects."""
+
+    documents = antigravity_hook_documents()
+    detail = classify_antigravity_hooks(
+        documents,
+        runtime_python=PYTHON,
+        runtime_root=REPO_ROOT,
+    )
+    stop = detail["events"]["Stop"]
+    return bool(detail["healthy"]), {
+        **stop,
+        "documents": [
+            {
+                "label": str(item.get("label", "")),
+                "managed": bool(item.get("managed")),
+                "enabled": bool(item.get("enabled")),
+                "problem": str(item.get("problem", "")),
+            }
+            for item in documents
+        ],
+    }
+
+
 def codex_hooks_feature_enabled(config_path: Path) -> tuple[bool, dict[str, Any]]:
     try:
         if config_path.is_symlink() or not config_path.is_file():
@@ -1613,15 +1641,17 @@ def configured_or_required_host_path(
     name: str,
     *,
     host: str,
-    required_hosts: set[str],
+    required_hosts: set[str] | None,
     default: Path,
 ) -> Path | None:
-    """Prefer an explicit managed path, using host defaults only as fallback."""
+    """Use configured paths for hosts covered by the ready policy."""
 
+    if required_hosts is not None and host not in required_hosts:
+        return None
     configured = configured_path(name)
     if configured is not None:
         return configured
-    return default if host in required_hosts else None
+    return default if required_hosts is not None else None
 
 
 def attested_host_hook_policy(
@@ -1672,7 +1702,7 @@ def attested_host_hook_policy(
         and hosts_payload_valid
         and hosts
         and len(hosts) == len(unique_hosts)
-        and set(hosts).issubset({"codex", "claude"})
+        and set(hosts).issubset(agent_hosts.AGENT_HOST_SET)
     )
     disabled_valid = bool(
         policy == "explicitly_disabled"
@@ -2336,7 +2366,7 @@ def observability_event_hygiene(conn: sqlite3.Connection) -> dict[str, int]:
         event_id = str(row["event_id"] or "")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{7,159}", event_id):
             counts["invalid_event_ids"] += 1
-        if str(row["actor"] or "") not in {"codex", "claude", "ailu", "human", "migration", "test"}:
+        if str(row["actor"] or "") not in agent_hosts.ALL_ACTORS:
             counts["invalid_actors"] += 1
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,159}", str(row["runtime_version"] or "")):
             counts["invalid_runtime_versions"] += 1
@@ -2477,7 +2507,7 @@ def search_observability_hygiene(conn: sqlite3.Connection) -> dict[str, int]:
         ):
             counts["invalid_returned_memory_ids"] += 1
         if (
-            str(row["actor"] or "") not in {"codex", "claude", "ailu", "human", "migration", "test", ""}
+            str(row["actor"] or "") not in {*agent_hosts.ALL_ACTORS, ""}
             or str(row["event_source"] or "") not in {"tool_observed", ""}
             or str(row["ranking_mode"] or "") not in agent_memory_observability.RANKING_MODES
             or str(row["worker_status"] or "") not in agent_memory_observability.WORKER_STATUSES
@@ -2494,6 +2524,110 @@ def search_observability_hygiene(conn: sqlite3.Connection) -> dict[str, int]:
         if restarts < 0:
             counts["invalid_controlled_fields"] += 1
     return counts
+
+
+def memory_use_observability_doctor_check(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Separate missing usage evidence from unsafe or invalid ledger state.
+
+    Successful business-task completion does not attest that every returned
+    candidate has a known disposition. Keep those gaps visible as warnings;
+    never infer a use label or change historical shadow acceptance evidence.
+    """
+
+    observability_columns = {
+        str(row[1]) for row in conn.execute("PRAGMA table_info(memory_use_events)")
+    }
+    required_observability_columns = {
+        "event_id", "actor", "task_id", "runtime_version", "event_type",
+        "source", "memory_ids_json", "memory_versions_json", "content_sha256",
+        "value", "reason_code", "confidence", "labeler_ref_sha256",
+        "labeler_ref_length", "read_mode", "result_count",
+        "required_live_verification_count", "requires_live_verification",
+        "full_utf8_bytes", "returned_utf8_bytes", "truncated", "page_count",
+        "task_class", "created_at",
+    }
+    schema_ok = required_observability_columns.issubset(observability_columns)
+    event_hygiene = (
+        observability_event_hygiene(conn)
+        if schema_ok
+        else {
+            "invalid_task_refs": 0,
+            "invalid_task_classes": 0,
+            "invalid_memory_id_payloads": 0,
+            "invalid_memory_refs": 0,
+            "missing_privacy_columns": len(
+                required_observability_columns - observability_columns
+            ),
+        }
+    )
+    chain_gaps: dict[str, int] = {"report_unavailable": 1}
+    if schema_ok:
+        try:
+            observability_report = agent_memory_observability.build_report(conn, days=7)
+            tool = observability_report["tool_observed"]
+            cross = observability_report["cross_metrics"]
+            chain = cross["chain_health"]
+            applicability = cross["applicable_yes"]
+            labels = applicability["labels_without_task_seen"]
+            shadow = cross["shadow_7d"]
+            if not all(isinstance(item, dict) for item in (tool, cross, chain, applicability, labels, shadow)):
+                raise ValueError("observability_report_invalid")
+            chain_gaps = {
+                "orphan_event_tasks": int(chain.get("orphan_event_tasks", 0) or 0),
+                "tasks_without_hook_denominator": int(tool.get("tasks_without_hook_denominator", 0) or 0),
+                "adopted_without_source_opened": int(chain.get("adopted_without_source_opened", 0) or 0),
+                "adopted_stale_without_live_verification": int(chain.get("adopted_stale_without_live_verification", 0) or 0),
+                "returned_without_disposition": int(chain.get("returned_without_disposition", 0) or 0),
+                "opened_without_disposition": int(chain.get("opened_without_disposition", 0) or 0),
+                "tasks_with_missing_disposition": int(chain.get("tasks_with_missing_disposition", 0) or 0),
+                "labels_without_task_seen": sum(
+                    int(item.get("total", 0) or 0)
+                    for item in labels.values()
+                    if isinstance(item, dict)
+                ) if isinstance(labels, dict) else 0,
+                "shadow_missing_denominator": int(shadow.get("missing_denominator", 0) or 0),
+                "shadow_privacy_violation": int(shadow.get("privacy_violation", 0) or 0),
+            }
+        except (sqlite3.Error, ValueError, TypeError, KeyError):
+            chain_gaps = {"report_unavailable": 1}
+    advisory_keys = {
+        "returned_without_disposition",
+        "opened_without_disposition",
+        "tasks_with_missing_disposition",
+    }
+    advisory_gaps = {
+        key: value for key, value in chain_gaps.items() if key in advisory_keys
+    }
+    blocking_gaps = {
+        key: value for key, value in chain_gaps.items() if key not in advisory_keys
+    }
+    integrity_ok = schema_ok and not any(event_hygiene.values()) and not any(blocking_gaps.values())
+    evidence_complete = integrity_ok and not any(advisory_gaps.values())
+    status = "fail" if not integrity_ok else ("pass" if evidence_complete else "warn")
+    messages = {
+        "pass": "Task observability integrity and reported usage evidence are complete.",
+        "warn": (
+            "Task observability integrity is valid, but candidate usage evidence is incomplete. "
+            "Business-task completion is recorded separately; unknown use is not inferred."
+        ),
+        "fail": "Task observability has unavailable evidence or invalid schema, privacy fields, adoption evidence, or task-denominator integrity.",
+    }
+    return {
+        "name": "memory_use_observability",
+        "status": status,
+        "message": messages[status],
+        "detail": {
+            "enabled": env_value("OBSERVABILITY_ENABLED", "false").strip().casefold() in {"1", "true", "yes", "on"},
+            "schema_columns": len(observability_columns),
+            **event_hygiene,
+            "chain_gaps": chain_gaps,
+            "blocking_chain_gaps": blocking_gaps,
+            "advisory_disposition_gaps": advisory_gaps,
+            "usage_evidence_complete": evidence_complete,
+            "business_task_completion_is_separate": True,
+            "sources_are_reported_separately": True,
+        },
+    }
 
 
 def markdown_hash_mismatches(
@@ -2858,6 +2992,27 @@ def eligible_vector(row: sqlite3.Row) -> bool:
 def shadow_lifecycle_doctor_check() -> dict[str, Any]:
     """Expose a lost version-bound rollout without disabling ordinary reads."""
     ranking = str(SEMANTIC_CONFIG.get("ranking_version", "hybrid-v1"))
+    if ranking == "hybrid-v2":
+        # Production v2 reads fail closed unless the cutover still verifies
+        # for this exact Runtime, e.g. after an unmanaged Runtime replacement.
+        try:
+            import agent_memory_shadow
+            verified = agent_memory_shadow.cutover_active()
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"name": "shadow_lifecycle", "status": "fail",
+                    "message": "The configured Hybrid v2 cutover could not be verified.",
+                    "detail": {"ranking_version": ranking,
+                               "reason_code": "SHADOW_STATUS_UNAVAILABLE",
+                               "error_type": type(exc).__name__}}
+        if not verified:
+            return {"name": "shadow_lifecycle", "status": "fail",
+                    "message": "Hybrid v2 is configured, but its cutover attestation does not verify for this Runtime; production searches fail closed.",
+                    "detail": {"ranking_version": ranking,
+                               "reason_code": "SHADOW_CUTOVER_ATTESTATION_INVALID",
+                               "next_action": "shadow rollback on the gated Runtime, or shadow carryforward after a managed upgrade"}}
+        return {"name": "shadow_lifecycle", "status": "pass",
+                "message": "Hybrid v2 cutover attestation verifies for this Runtime.",
+                "detail": {"ranking_version": ranking, "cutover_verified": True}}
     if ranking != "hybrid-v2-shadow":
         return {"name": "shadow_lifecycle", "status": "pass",
                 "message": "No pending shadow rollout is configured.",
@@ -2869,9 +3024,15 @@ def shadow_lifecycle_doctor_check() -> dict[str, Any]:
         return {"name": "shadow_lifecycle", "status": "fail",
                 "message": "The configured shadow rollout could not be verified.",
                 "detail": {"reason_code": "SHADOW_STATUS_UNAVAILABLE", "error_type": type(exc).__name__}}
+    # A missing use declaration is an evidence gap the owning session closes
+    # on a later turn (its Stop hook asks again); the cutover gate still
+    # refuses until it is closed. Failing Doctor for it instead stalled every
+    # content migration and publish-ready check whenever one agent declared
+    # late (2026-11-29 19:58, 2026-11-30 09:33), so it waits like the others.
     pending = {"SHADOW_NOT_STARTED", "SHADOW_MINIMUM_DURATION_NOT_MET",
                "SHADOW_BENCHMARK_ATTESTATION_MISSING", "SHADOW_STALE_CANARY_ATTESTATION_MISSING",
-               "SHADOW_REAL_RETRIEVAL_DENOMINATOR_MISSING"}
+               "SHADOW_REAL_RETRIEVAL_DENOMINATOR_MISSING",
+               "SHADOW_CANDIDATE_DISPOSITION_MISSING"}
     failures = list(report.get("gate_failures", []))
     state = str(report.get("status", "invalid"))
     severity = "pass" if report.get("ok") else "warn"
@@ -3341,79 +3502,7 @@ def collect_checks(
         ),
         search_hygiene,
     )
-    observability_columns = {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(memory_use_events)")
-    }
-    required_observability_columns = {
-        "event_id", "actor", "task_id", "runtime_version", "event_type",
-        "source", "memory_ids_json", "memory_versions_json", "content_sha256",
-        "value", "reason_code", "confidence", "labeler_ref_sha256",
-        "labeler_ref_length", "read_mode", "result_count",
-        "required_live_verification_count", "requires_live_verification",
-        "full_utf8_bytes", "returned_utf8_bytes", "truncated", "page_count",
-        "task_class", "created_at",
-    }
-    event_hygiene = (
-        observability_event_hygiene(conn)
-        if required_observability_columns.issubset(observability_columns)
-        else {
-            "invalid_task_refs": 0,
-            "invalid_task_classes": 0,
-            "invalid_memory_id_payloads": 0,
-            "invalid_memory_refs": 0,
-            "missing_privacy_columns": len(
-                required_observability_columns - observability_columns
-            ),
-        }
-    )
-    observability_report: dict[str, Any] = {}
-    chain_gaps: dict[str, int] = {"report_unavailable": 1}
-    if required_observability_columns.issubset(observability_columns):
-        try:
-            observability_report = agent_memory_observability.build_report(conn, days=7)
-            tool = observability_report.get("tool_observed", {})
-            cross = observability_report.get("cross_metrics", {})
-            chain = cross.get("chain_health", {}) if isinstance(cross, dict) else {}
-            applicability = cross.get("applicable_yes", {}) if isinstance(cross, dict) else {}
-            labels = applicability.get("labels_without_task_seen", {}) if isinstance(applicability, dict) else {}
-            shadow = cross.get("shadow_7d", {}) if isinstance(cross, dict) else {}
-            chain_gaps = {
-                "orphan_event_tasks": int(chain.get("orphan_event_tasks", 0) or 0),
-                "tasks_without_hook_denominator": int(tool.get("tasks_without_hook_denominator", 0) or 0),
-                "adopted_without_source_opened": int(chain.get("adopted_without_source_opened", 0) or 0),
-                "adopted_stale_without_live_verification": int(chain.get("adopted_stale_without_live_verification", 0) or 0),
-                "returned_without_disposition": int(chain.get("returned_without_disposition", 0) or 0),
-                "opened_without_disposition": int(chain.get("opened_without_disposition", 0) or 0),
-                "tasks_with_missing_disposition": int(chain.get("tasks_with_missing_disposition", 0) or 0),
-                "labels_without_task_seen": sum(
-                    int(item.get("total", 0) or 0)
-                    for item in labels.values()
-                    if isinstance(item, dict)
-                ) if isinstance(labels, dict) else 0,
-                "shadow_missing_denominator": int(shadow.get("missing_denominator", 0) or 0),
-                "shadow_privacy_violation": int(shadow.get("privacy_violation", 0) or 0),
-            }
-        except (sqlite3.Error, ValueError, TypeError):
-            chain_gaps = {"report_unavailable": 1}
-    observability_ok = (
-        required_observability_columns.issubset(observability_columns)
-        and not any(event_hygiene.values())
-        and not any(chain_gaps.values())
-    )
-    add(
-        checks,
-        "memory_use_observability",
-        "pass" if observability_ok else "fail",
-        "Task observability schema, task classes, and opaque references are valid."
-        if observability_ok else "Task observability schema, task classes, or opaque references are invalid.",
-        {
-            "enabled": env_value("OBSERVABILITY_ENABLED", "false").strip().casefold() in {"1", "true", "yes", "on"},
-            "schema_columns": len(observability_columns),
-            **event_hygiene,
-            "chain_gaps": chain_gaps,
-            "sources_are_reported_separately": True,
-        },
-    )
+    checks.append(memory_use_observability_doctor_check(conn))
     claims_ok, claims_detail = session_claim_hygiene(conn)
     stale_claim_count = len(claims_detail.get("stale", []))
     add(
@@ -3592,7 +3681,7 @@ def collect_checks(
             ),
             host_policy,
         )
-    required_hosts = set(host_policy["hosts"]) if host_policy["valid"] else set()
+    required_hosts = set(host_policy["hosts"]) if host_policy["valid"] else None
     if HOST_CONFIG or required_hosts:
         automation_failure_status = "warn" if allow_content_migration_bootstrap else "fail"
         codex_hooks_path = configured_or_required_host_path(
@@ -3623,15 +3712,32 @@ def collect_checks(
                 {**codex_detail, **feature_detail},
             )
 
+        if required_hosts and "antigravity" in required_hosts and os.name != "nt":
+            antigravity_ok, antigravity_detail = antigravity_hook_semantics()
+            add(
+                checks,
+                "antigravity_stop_hook",
+                "pass" if antigravity_ok else automation_failure_status,
+                (
+                    "Antigravity Stop hook is configured in the managed plugin."
+                    if antigravity_ok
+                    else "Antigravity Stop hook is missing, disabled, duplicated, or ambiguous."
+                ),
+                antigravity_detail,
+            )
+
         claude_settings_path = configured_or_required_host_path(
             "claude_settings_json",
             host="claude",
             required_hosts=required_hosts,
             default=Path.home() / ".claude" / "settings.json",
         )
-        claude_fragment_path = configured_path("claude_hooks_fragment")
-        if "claude" in required_hosts and claude_fragment_path is None:
-            claude_fragment_path = CONFIG_ROOT / "config" / "claude-hooks.json"
+        claude_fragment_path = configured_or_required_host_path(
+            "claude_hooks_fragment",
+            host="claude",
+            required_hosts=required_hosts,
+            default=CONFIG_ROOT / "config" / "claude-hooks.json",
+        )
         claude_settings = read_json_object(claude_settings_path) if claude_settings_path else {}
         expected_hooks = read_json_object(claude_fragment_path) if claude_fragment_path else {}
         if claude_settings_path or claude_fragment_path:
@@ -3665,7 +3771,11 @@ def collect_checks(
                 semantics_detail,
             )
 
-        cc_switch_path = configured_path("cc_switch_db")
+        cc_switch_path = (
+            configured_path("cc_switch_db")
+            if required_hosts is None or "claude" in required_hosts
+            else None
+        )
         if cc_switch_path:
             cc_ok, cc_detail = cc_switch_hooks_match(cc_switch_path, expected_hooks)
             add(checks, "claude_hook_persistence", "pass" if cc_ok else automation_failure_status, "Claude hook persistence is healthy." if cc_ok else "A provider manager may overwrite Claude hooks.", cc_detail)

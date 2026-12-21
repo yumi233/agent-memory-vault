@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 
 
@@ -67,7 +68,7 @@ OUTCOME_STATUS_VALUES = {
     "superseded",
     "unverifiable",
 }
-RECORDED_BY_VALUES = {"human", "codex", "claude"}
+RECORDED_BY_VALUES = {"human", *agent_hosts.AGENT_HOSTS}
 CONFIDENCE_VALUES = {"high", "medium", "low"}
 DECISION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{5,127}$")
 

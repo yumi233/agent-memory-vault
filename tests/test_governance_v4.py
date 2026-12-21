@@ -148,7 +148,7 @@ class GovernanceV4Tests(unittest.TestCase):
         }
         previous_actor = memory_write.ACTOR
         try:
-            for actor in ("codex", "claude", "ailu"):
+            for actor in ("codex", "claude", "antigravity"):
                 memory_write.ACTOR = actor
                 with self.subTest(actor=actor), mock.patch.object(
                     memory_write, "_formal_target", return_value=target
@@ -204,7 +204,7 @@ class GovernanceV4Tests(unittest.TestCase):
         }
         previous_actor = memory_write.ACTOR
         try:
-            for actor in ("codex", "claude", "ailu"):
+            for actor in ("codex", "claude", "antigravity"):
                 memory_write.ACTOR = actor
                 with self.subTest(actor=actor), mock.patch.object(
                     memory_write, "_authorized_intent", return_value=stored
@@ -468,15 +468,18 @@ class GovernanceV4Tests(unittest.TestCase):
                 "ACTION_SENSITIVE_FACT_REQUIRED",
             )
 
+        # Keep the complete atomic fact inside its 90-day review window: fixed
+        # dates aged out on 2026-11-22 and turned this into an overdue fact.
         today = dt.date.today()
+        atomic_valid_from = (today - dt.timedelta(days=30)).isoformat()
+        atomic_verified_at = (today - dt.timedelta(days=7)).isoformat()
         atomic = ordinary.replace(
             "risk_class: ordinary",
             "risk_class: action_sensitive",
         ).replace(
             "review_after_days: 90\n",
             "review_after_days: 90\nfact_key: project.owner\n"
-            f"valid_from: {(today - dt.timedelta(days=2)).isoformat()}\n"
-            f"valid_until: \"\"\nverified_at: {today.isoformat()}\n",
+            f"valid_from: {atomic_valid_from}\nvalid_until: \"\"\nverified_at: {atomic_verified_at}\n",
         )
         memory_write._validate_write_temporal_gate(
             proposal_text=atomic,
@@ -509,6 +512,8 @@ class GovernanceV4Tests(unittest.TestCase):
 
         expiring = (
             atomic.replace("temporal_policy: reviewable", "temporal_policy: expiring")
+            .replace(f"valid_from: {atomic_valid_from}", f"valid_from: {(today - dt.timedelta(days=2)).isoformat()}")
+            .replace(f"verified_at: {atomic_verified_at}", f"verified_at: {today.isoformat()}")
             .replace('valid_until: ""', f"valid_until: {(today + dt.timedelta(days=1)).isoformat()}")
         )
         memory_write._validate_write_temporal_gate(
@@ -1274,7 +1279,7 @@ class GovernanceV4Tests(unittest.TestCase):
                         )
                     )
             for actor, operation, target in (
-                ("ailu", "governance_migration", readme),
+                ("human", "governance_migration", readme),
                 ("codex", "content_update", readme),
                 ("codex", "status_transition", readme),
                 ("codex", "governance_migration", template),
@@ -1461,9 +1466,9 @@ class GovernanceV4Tests(unittest.TestCase):
                             raw_session_id="session-1",
                         )
                     self.assertEqual(normal_read.exception.reason_code, "STATUS_NOT_ACTIVE")
-            with mock.patch.object(memory_write, "ACTOR", "ailu"), mock.patch.object(
+            with mock.patch.object(memory_write, "ACTOR", "human"), mock.patch.object(
                 memory_write, "_formal_target", return_value=canonical
-            ), self.assertRaises(memory_write.MemoryWriteError) as ailu_read:
+            ), self.assertRaises(memory_write.MemoryWriteError) as non_host_read:
                 memory_write.read_target(
                     {
                         "target_relative_path": canonical.rel_path,
@@ -1473,7 +1478,7 @@ class GovernanceV4Tests(unittest.TestCase):
                     },
                     raw_session_id="session-1",
                 )
-            self.assertEqual(ailu_read.exception.reason_code, "STATUS_TRANSITION_FORBIDDEN")
+            self.assertEqual(non_host_read.exception.reason_code, "STATUS_TRANSITION_FORBIDDEN")
         self.assertEqual(metadata["status"], "candidate")
 
     def test_governance_supporting_read_and_prepare_use_the_same_exception(self) -> None:

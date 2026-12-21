@@ -97,6 +97,35 @@ EXPLANATIONS: dict[str, Explanation] = {
             "Apply and verify the managed migration; do not execute a low-level Python script directly.",
         ),
     ),
+    "STATE_SNAPSHOT_BUSY": Explanation(
+        title="Agent Memory state is being written by another process",
+        summary=(
+            "A read-only command met uncheckpointed state from Doctor or another session's write. "
+            "The Runtime is healthy; the read is refused only so it cannot return stale rows."
+        ),
+        recovery=(
+            "Wait a minute and rerun the same read-only command.",
+            "Doctor can take several minutes; ps shows a running memoryctl doctor while it lasts.",
+        ),
+        forbidden=(
+            "Do not run memoryctl migrate, reinstall, or treat this as a Runtime fault.",
+            "Do not open state.sqlite with sqlite3 -readonly or poll it in a loop.",
+        ),
+    ),
+    "OTHER_SESSION_CLOSEOUT_PENDING": Explanation(
+        title="Another session's applied write has not finished closeout",
+        summary=(
+            "This apply wrote nothing and its proposal is closed. The message names the blocking file, "
+            "the other session's hash prefix, and how long ago it was written."
+        ),
+        recovery=(
+            "Wait a minute or two, then redo the whole write: read-target, prepare, apply.",
+            "If the same file keeps blocking for a long time, report it to the user.",
+        ),
+        forbidden=(
+            "Do not take over the other session's lease, edit its file, or run closeout with --global.",
+        ),
+    ),
     "INSTALL_ALREADY_RUNNING": Explanation(
         title="Another POSIX installation owns the total-install lock",
         summary="Only one installer may mutate Runtime, state, Host automation, and scheduler state at a time.",

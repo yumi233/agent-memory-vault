@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import copy
 import datetime as dt
 import hashlib
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 from agent_memory_state import StateSecurityError, secure_read_bytes_beneath, secure_sqlite_connect
 
@@ -31,6 +33,11 @@ VAULT_ROOT = expand_path(env_value("ROOT", str(DEFAULT_VAULT_ROOT))).resolve()
 STATE_DB = expand_path(env_value("STATE_DB", "$HOME/.config/agent-memory/state.sqlite")).resolve()
 ZVEC_SCRIPT = SCRIPT_ROOT / "agent_memory_zvec_index.py"
 ZVEC_PYTHON = env_value("ZVEC_PYTHON", sys.executable)
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_SEARCH_READY_VERIFIED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_SEARCH_READY_VERIFIED",
+    default=False,
+)
 REVIEW_OVERDUE_WARNING = "memory_review_overdue"
 NON_REVIEWABLE_VERIFICATION_SOURCES = {"structural", "snapshot"}
 UNVERIFIED_VERIFICATION_SOURCES = {"mtime_fallback", "needs_review"}
@@ -41,7 +48,7 @@ INACTIVE_REFERENCE_STATUSES = frozenset({"outdated", "archived"})
 RETRIEVAL_BACKENDS_UNAVAILABLE = "RETRIEVAL_BACKENDS_UNAVAILABLE"
 RETRIEVAL_BACKEND_REQUIRED_UNAVAILABLE = "RETRIEVAL_BACKEND_REQUIRED_UNAVAILABLE"
 SEARCH_ACTOR_SCOPE_CONFLICT = "SEARCH_ACTOR_SCOPE_CONFLICT"
-AILU_SEARCH_DISABLED = "AILU_SEARCH_DISABLED"
+SEARCH_ACTOR_UNSUPPORTED = "SEARCH_ACTOR_UNSUPPORTED"
 CHECKPOINT_RANKING_VERSION = "hybrid-v1"
 CHECKPOINT_COMMIT = "3d57999"
 PATH_TRACK_FLOORS = {"项目": "project", "工作流": "workflow", "决策": "decision"}
@@ -260,9 +267,9 @@ def enforce_runtime_actor_scope(args: argparse.Namespace) -> str:
 
     ``memoryctl`` supplies ``MEMORY_ACTOR`` to the child process.  Treat that
     value as the authority and the CLI flag merely as a consistency assertion.
-    Canonical Retrieve uses the same search engine in-process; its private
-    namespace marker is the only exception that permits Ailu candidate
-    discovery, while the public/raw Ailu Search surface remains disabled.
+    Canonical Retrieve uses the same search engine in-process and binds its
+    private namespace marker to the same identity.  An identity the Runtime
+    does not know fails closed instead of receiving unscoped visibility.
     """
 
     runtime_actor = unicodedata.normalize(
@@ -271,19 +278,14 @@ def enforce_runtime_actor_scope(args: argparse.Namespace) -> str:
     canonical_actor = unicodedata.normalize(
         "NFKC", str(getattr(args, "_canonical_retrieve_actor", "") or "").strip()
     ).casefold()
-    if runtime_actor in {"codex", "claude", "ailu"} and canonical_actor:
+    if runtime_actor in agent_hosts.CANONICAL_WRITER_ACTORS and canonical_actor:
         if canonical_actor != runtime_actor:
             raise SearchProtocolError(SEARCH_ACTOR_SCOPE_CONFLICT)
     effective_actor = runtime_actor or canonical_actor
-    if effective_actor == "ailu":
-        if canonical_actor != "ailu":
-            raise SearchProtocolError(AILU_SEARCH_DISABLED)
-        # Ailu's exact app/project boundary is re-read from Markdown by
-        # Canonical Retrieve.  Candidate search may see shared rows only.
-        if str(getattr(args, "agent_scope", "") or "") != "shared":
-            raise SearchProtocolError(SEARCH_ACTOR_SCOPE_CONFLICT)
-        return effective_actor
-    if effective_actor in {"codex", "claude"}:
+    for value in (runtime_actor, canonical_actor):
+        if value and value not in agent_hosts.ALL_ACTORS:
+            raise SearchProtocolError(SEARCH_ACTOR_UNSUPPORTED)
+    if effective_actor in agent_hosts.AGENT_HOST_SET:
         requested = unicodedata.normalize(
             "NFKC", str(getattr(args, "agent_scope", "") or "").strip()
         ).casefold()
@@ -318,7 +320,8 @@ def compact_match_text(text: str) -> str:
 
 
 def connect(*, read_only: bool = False) -> sqlite3.Connection:
-    assert_runtime_ready("search")
+    if not _SEARCH_READY_VERIFIED.get():
+        assert_runtime_ready("search")
     return secure_sqlite_connect(
         STATE_DB,
         create=False,
@@ -1062,6 +1065,199 @@ def command_env_offline() -> dict[str, str]:
     return env
 
 
+def _can_use_inprocess_zvec() -> bool:
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return False
+    try:
+        expected_script = (SCRIPT_ROOT / "agent_memory_zvec_index.py").resolve()
+        if Path(ZVEC_SCRIPT).resolve() != expected_script:
+            return False
+        if Path(ZVEC_PYTHON).resolve() != Path(sys.executable).resolve():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _zvec_search_in_process_payload(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Run semantic vector query in-process when ZVEC_PYTHON is the current interpreter.
+
+    Eliminates ~400-500ms of per-query Python/C++ extension startup and redundant
+    runtime readiness scans while preserving identical lock boundaries, read-only
+    SQLite access, binding checks, and deterministic native collection release.
+    """
+    if not _can_use_inprocess_zvec():
+        return None
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("zvec") is None:
+            return None
+        import agent_memory_embedding_worker as embedding_worker
+        import agent_memory_zvec_index as zvec_mod
+    except Exception:
+        return None
+
+    total_budget = max(float(getattr(args, "zvec_timeout", 14.0)), 0.1)
+    deadline = time.monotonic() + total_budget
+    candidate_limit = backend_candidate_limit(args)
+    lock_timeout = float(getattr(args, "zvec_lock_timeout", DEFAULT_ZVEC_LOCK_TIMEOUT))
+    cold_timeout = float(getattr(args, "worker_cold_timeout", DEFAULT_WORKER_COLD_TIMEOUT))
+    warm_timeout = float(getattr(args, "worker_warm_timeout", DEFAULT_WORKER_WARM_TIMEOUT))
+    idle_seconds = int(getattr(args, "worker_idle_seconds", DEFAULT_WORKER_IDLE_SECONDS))
+
+    model = env_value("EMBEDDING_MODEL", zvec_mod.DEFAULT_MODEL)
+    raw_revision = env_value("MODEL_REVISION", zvec_mod.DEFAULT_MODEL_REVISION)
+    embedding_dim = int(
+        configured_number(
+            "EMBEDDING_DIM",
+            str(zvec_mod.DEFAULT_EMBEDDING_DIM),
+            minimum=1,
+            maximum=8192,
+            integer=True,
+        )
+    )
+    model_manifest = expand_path(
+        env_value("MODEL_MANIFEST", str(zvec_mod.DEFAULT_MODEL_MANIFEST))
+    ).resolve()
+    collection_path = expand_path(
+        env_value("VECTOR_DIR", str(zvec_mod.DEFAULT_COLLECTION_PATH))
+    ).resolve()
+    socket_base = expand_path(
+        env_value("EMBEDDING_WORKER_SOCKET", str(embedding_worker.DEFAULT_SOCKET_BASE))
+    ).resolve()
+
+    resolved_revision = raw_revision
+    model_manifest_sha = ""
+    binding_id = ""
+    try:
+        if not _SEARCH_READY_VERIFIED.get():
+            zvec_mod.assert_runtime_ready("zvec")
+        resolved_revision, model_manifest_sha = embedding_worker.resolve_model_binding(
+            model,
+            raw_revision,
+            embedding_dim,
+            model_manifest,
+        )
+        binding_id = embedding_worker.model_binding_id(
+            model,
+            resolved_revision,
+            embedding_dim,
+            model_manifest_sha,
+        )
+        with contextlib.closing(
+            secure_sqlite_connect(
+                STATE_DB,
+                create=False,
+                read_only=True,
+                row_factory=sqlite3.Row,
+                pragmas=("PRAGMA busy_timeout=10000",),
+            )
+        ) as zvec_conn:
+            zvec_mod.assert_schema_ready(zvec_conn)
+            zvec_mod.assert_index_binding(zvec_conn, binding_id)
+            remaining = max(deadline - time.monotonic(), 0.05)
+            query_embedding, worker_status = embedding_worker.embed_query(
+                args.query,
+                model=model,
+                revision=resolved_revision,
+                embedding_dim=embedding_dim,
+                cold_timeout=min(cold_timeout, remaining),
+                warm_timeout=min(warm_timeout, remaining),
+                idle_seconds=idle_seconds,
+                socket_base=socket_base,
+                model_manifest=model_manifest,
+            )
+            vector_candidate_limit = min(
+                max(
+                    candidate_limit * zvec_mod.DEFAULT_CANDIDATE_POOL_FACTOR,
+                    zvec_mod.DEFAULT_CANDIDATE_POOL_MIN,
+                ),
+                zvec_mod.DEFAULT_CANDIDATE_POOL_MAX,
+            )
+            store = zvec_mod.ZvecStore(collection_path, embedding_dim)
+            lock_budget = min(lock_timeout, max(deadline - time.monotonic(), 0.05))
+            with zvec_mod.zvec_lock(exclusive=True, timeout=lock_budget):
+                try:
+                    store.open_existing()
+                    scored_ids = store.search(query_embedding, vector_candidate_limit)
+                finally:
+                    store.close()
+            rows = zvec_mod.vector_rows(
+                zvec_conn,
+                scored_ids,
+                args.query,
+                expected_embedding_binding=binding_id,
+            )[: max(candidate_limit, 1)]
+            return {"query": args.query, "results": rows, "embedding": worker_status}
+    except TimeoutError:
+        try:
+            manifest_sha = embedding_worker.runtime_manifest_sha256()
+            identity = embedding_worker.worker_identity(
+                model, resolved_revision, embedding_dim, manifest_sha, model_manifest_sha
+            )
+        except Exception:
+            manifest_sha = ""
+            identity = ""
+        return {
+            "query": args.query,
+            "error": "ZVEC_LOCK_TIMEOUT",
+            "reason_code": "ZVEC_LOCK_TIMEOUT",
+            "embedding": {
+                "worker_status": "ok",
+                "worker_restart_count": 0,
+                "worker_identity": identity,
+                "model": model,
+                "model_revision": resolved_revision,
+                "embedding_dim": embedding_dim,
+                "runtime_manifest_sha256": manifest_sha,
+                "model_manifest_sha256": model_manifest_sha,
+                "model_binding_id": binding_id,
+            },
+            "results": [],
+        }
+    except RuntimeTransitionError:
+        return {
+            "query": args.query,
+            "error": "RUNTIME_TRANSITION_INCOMPLETE",
+            "reason_code": "RUNTIME_TRANSITION_INCOMPLETE",
+            "embedding": {"worker_status": "failed", "worker_restart_count": 0},
+            "results": [],
+        }
+    except Exception as exc:
+        code = str(getattr(exc, "code", "") or "")
+        detail = str(exc)
+        if not code and re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", detail):
+            code = detail
+        reason_code = code or "SEMANTIC_EMBEDDING_UNAVAILABLE"
+        restart_count = int(getattr(exc, "restart_count", 0) or 0)
+        try:
+            manifest_sha = embedding_worker.runtime_manifest_sha256()
+            identity = embedding_worker.worker_identity(
+                model, resolved_revision, embedding_dim, manifest_sha, model_manifest_sha
+            )
+        except Exception:
+            manifest_sha = ""
+            identity = ""
+        return {
+            "query": args.query,
+            "error": reason_code,
+            "reason_code": reason_code,
+            "embedding": {
+                "worker_status": "failed",
+                "worker_restart_count": min(max(restart_count, 0), 1),
+                "worker_identity": identity,
+                "model": model,
+                "model_revision": resolved_revision,
+                "embedding_dim": embedding_dim,
+                "runtime_manifest_sha256": manifest_sha,
+                "model_manifest_sha256": model_manifest_sha,
+                "model_binding_id": binding_id,
+            },
+            "results": [],
+        }
+
+
 def zvec_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str]]:
     semantic_mode = str(getattr(args, "semantic_mode", "auto") or "auto")
     if bool(getattr(args, "no_zvec", False)) or semantic_mode == "off":
@@ -1074,58 +1270,60 @@ def zvec_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str]
         setattr(args, "_worker_status", "failed")
         setattr(args, "_worker_restart_count", 0)
         return [], [f"zvec script missing: {ZVEC_SCRIPT}"]
-    command = [
-        ZVEC_PYTHON,
-        str(ZVEC_SCRIPT),
-        "--search-stdin",
-        "--limit",
-        str(backend_candidate_limit(args)),
-        "--lock-timeout",
-        str(float(getattr(args, "zvec_lock_timeout", DEFAULT_ZVEC_LOCK_TIMEOUT))),
-        "--worker-cold-timeout",
-        str(float(getattr(args, "worker_cold_timeout", DEFAULT_WORKER_COLD_TIMEOUT))),
-        "--worker-warm-timeout",
-        str(float(getattr(args, "worker_warm_timeout", DEFAULT_WORKER_WARM_TIMEOUT))),
-        "--worker-idle-seconds",
-        str(int(getattr(args, "worker_idle_seconds", DEFAULT_WORKER_IDLE_SECONDS))),
-        "--json",
-    ]
-    try:
-        completed = subprocess.run(
-            command,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            capture_output=True,
-            timeout=args.zvec_timeout,
-            env=command_env_offline(),
-            input=args.query,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        setattr(args, "_zvec_status", "failed")
-        setattr(args, "_worker_status", "failed")
-        setattr(args, "_worker_restart_count", 0)
-        return [], [f"zvec search timed out after {args.zvec_timeout}s"]
-    except OSError as exc:
-        setattr(args, "_zvec_status", "failed")
-        setattr(args, "_worker_status", "failed")
-        setattr(args, "_worker_restart_count", 0)
-        return [], [f"zvec search failed to start: {exc}"]
-    if completed.returncode != 0 and not completed.stdout.strip():
-        detail = completed.stderr.strip() or f"returncode={completed.returncode}"
-        setattr(args, "_zvec_status", "failed")
-        setattr(args, "_worker_status", "failed")
-        setattr(args, "_worker_restart_count", 0)
-        return [], [f"zvec search failed: {detail}"]
-    try:
-        payload = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        detail = completed.stderr.strip() or completed.stdout.strip()[:300]
-        setattr(args, "_zvec_status", "failed")
-        setattr(args, "_worker_status", "failed")
-        setattr(args, "_worker_restart_count", 0)
-        return [], [f"zvec returned non-json output: {detail}"]
+    payload = _zvec_search_in_process_payload(args)
+    if payload is None:
+        command = [
+            ZVEC_PYTHON,
+            str(ZVEC_SCRIPT),
+            "--search-stdin",
+            "--limit",
+            str(backend_candidate_limit(args)),
+            "--lock-timeout",
+            str(float(getattr(args, "zvec_lock_timeout", DEFAULT_ZVEC_LOCK_TIMEOUT))),
+            "--worker-cold-timeout",
+            str(float(getattr(args, "worker_cold_timeout", DEFAULT_WORKER_COLD_TIMEOUT))),
+            "--worker-warm-timeout",
+            str(float(getattr(args, "worker_warm_timeout", DEFAULT_WORKER_WARM_TIMEOUT))),
+            "--worker-idle-seconds",
+            str(int(getattr(args, "worker_idle_seconds", DEFAULT_WORKER_IDLE_SECONDS))),
+            "--json",
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=args.zvec_timeout,
+                env=command_env_offline(),
+                input=args.query,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            setattr(args, "_zvec_status", "failed")
+            setattr(args, "_worker_status", "failed")
+            setattr(args, "_worker_restart_count", 0)
+            return [], [f"zvec search timed out after {args.zvec_timeout}s"]
+        except OSError as exc:
+            setattr(args, "_zvec_status", "failed")
+            setattr(args, "_worker_status", "failed")
+            setattr(args, "_worker_restart_count", 0)
+            return [], [f"zvec search failed to start: {exc}"]
+        if completed.returncode != 0 and not completed.stdout.strip():
+            detail = completed.stderr.strip() or f"returncode={completed.returncode}"
+            setattr(args, "_zvec_status", "failed")
+            setattr(args, "_worker_status", "failed")
+            setattr(args, "_worker_restart_count", 0)
+            return [], [f"zvec search failed: {detail}"]
+        try:
+            payload = json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            detail = completed.stderr.strip() or completed.stdout.strip()[:300]
+            setattr(args, "_zvec_status", "failed")
+            setattr(args, "_worker_status", "failed")
+            setattr(args, "_worker_restart_count", 0)
+            return [], [f"zvec returned non-json output: {detail}"]
     embedding_status = payload.get("embedding", {})
     if not isinstance(embedding_status, dict):
         embedding_status = {}
@@ -1803,6 +2001,58 @@ def index_projection_health() -> dict[str, Any]:
         return {"status": "unavailable"}
 
 
+# Relative relevance floor for Agent-facing checkpoint results.  A row is kept
+# only when its checkpoint score is at least this share of the top row's score.
+# Calibrated on the replay and noise query sets (2026-11-28): it removed about
+# half of the off-topic top-5 positions without losing any replay answer.  The
+# hybrid-v2 lane is excluded because RRF scores are rank-based, so a ratio of
+# them carries no relevance meaning.
+RELEVANCE_FLOOR_RATIO = 0.5
+
+
+def apply_relevance_floor(
+    rows: list[SearchResult],
+    ratio: float = RELEVANCE_FLOOR_RATIO,
+) -> tuple[list[SearchResult], int]:
+    """Drop rows far below the best match; return ``(kept, dropped_count)``."""
+
+    if not rows:
+        return rows, 0
+    top = max(float(row.legacy_score) for row in rows)
+    if top <= 0:
+        return rows, 0
+    threshold = top * ratio
+    kept = [row for row in rows if float(row.legacy_score) >= threshold]
+    return kept, len(rows) - len(kept)
+
+
+# Agent-facing results leave out ``用户记忆/``.  Those few hub documents
+# (preferences, profile, local file locations) match a wide range of unrelated
+# queries (in the 2026-11-17 noise probe they and one archive document held 8%
+# of all top-5 positions), and the vault entry rules already route Agents to
+# read them directly by path.  Write-time reconciliation, closeout, and
+# benchmarks keep seeing them, so duplicate detection is unchanged.
+USER_MEMORY_TOP_LEVEL = "用户记忆"
+
+
+def is_user_memory_path(rel_path: str) -> bool:
+    normalized = unicodedata.normalize("NFC", str(rel_path or "").replace("\\", "/")).lstrip("/")
+    return normalized.split("/", 1)[0] == USER_MEMORY_TOP_LEVEL
+
+
+def drop_user_memory(rows: list[SearchResult]) -> tuple[list[SearchResult], int]:
+    """Remove ``用户记忆/`` rows; return ``(kept, dropped_count)``."""
+
+    kept = [row for row in rows if not is_user_memory_path(row.rel_path)]
+    return kept, len(rows) - len(kept)
+
+
+def user_memory_exclusion_active(args: argparse.Namespace) -> bool:
+    if not bool(getattr(args, "exclude_user_memory", False)):
+        return False
+    return str(getattr(args, "track", "") or "").strip() != "user"
+
+
 def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str], bool]:
     started = time.monotonic()
     enforce_runtime_actor_scope(args)
@@ -1815,6 +2065,25 @@ def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str],
         # Check before starting any backend/Worker so a caller-supplied flag or
         # environment override cannot even execute the production v2 path.
         raise shadow_gate.ShadowGateError("HYBRID_V2_CUTOVER_ATTESTATION_REQUIRED")
+    ready_preverified = False
+    try:
+        assert_runtime_ready("search")
+        ready_preverified = True
+    except RuntimeTransitionError:
+        ready_preverified = False
+    ready_token = _SEARCH_READY_VERIFIED.set(True) if ready_preverified else None
+    try:
+        return _run_search_body(args, started, requested_ranking)
+    finally:
+        if ready_token is not None:
+            _SEARCH_READY_VERIFIED.reset(ready_token)
+
+
+def _run_search_body(
+    args: argparse.Namespace,
+    started: float,
+    requested_ranking: str,
+) -> tuple[list[SearchResult], list[str], bool]:
     warnings: list[str] = []
     result_by_backend: dict[str, list[SearchResult]] = {}
     task_health: dict[str, bool] = {}
@@ -1823,15 +2092,17 @@ def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str],
     semantic_enabled = run_v2 and not bool(getattr(args, "no_zvec", False)) and str(
             getattr(args, "semantic_mode", "auto") or "auto"
         ) != "off"
-    max_workers = int(run_checkpoint) + int(run_v2) + int(semantic_enabled)
+    max_workers = int(run_checkpoint) + int(run_v2) + int(semantic_enabled) + 1
+    projection_health: dict[str, Any] = {"status": "unavailable"}
     with ThreadPoolExecutor(max_workers=max(max_workers, 1)) as executor:
         tasks: dict[Any, str] = {}
         if run_checkpoint:
-            tasks[executor.submit(legacy_sqlite_search, args)] = "legacy_sqlite"
+            tasks[executor.submit(contextvars.copy_context().run, legacy_sqlite_search, args)] = "legacy_sqlite"
         if run_v2:
-            tasks[executor.submit(sqlite_search, args)] = "sqlite_v2"
+            tasks[executor.submit(contextvars.copy_context().run, sqlite_search, args)] = "sqlite_v2"
         if semantic_enabled:
-            tasks[executor.submit(zvec_search, args)] = "zvec"
+            tasks[executor.submit(contextvars.copy_context().run, zvec_search, args)] = "zvec"
+        proj_future = executor.submit(contextvars.copy_context().run, index_projection_health)
         for future in as_completed(tasks):
             backend = tasks[future]
             try:
@@ -1841,6 +2112,10 @@ def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str],
             warnings.extend(task_warnings)
             result_by_backend[backend] = rows
             task_health[backend] = bool(rows or not task_warnings)
+        try:
+            projection_health = proj_future.result()
+        except Exception:  # pragma: no cover
+            projection_health = {"status": "unavailable"}
     legacy_status = str(
         getattr(
             args,
@@ -1884,10 +2159,26 @@ def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str],
         effective_ranking = CHECKPOINT_RANKING_VERSION
     setattr(args, "_effective_ranking_version", effective_ranking)
     rows = [row for row in rows if result_matches_filters(row, args)]
+    # Applied before --limit so the caller still gets up to ``limit`` rows.
+    # The Shadow telemetry ids above are recorded before this step.
+    # An explicit ``--track user`` asks for exactly these documents.
+    user_memory_excluded = 0
+    if user_memory_exclusion_active(args):
+        rows, user_memory_excluded = drop_user_memory(rows)
+    setattr(args, "_user_memory_excluded", user_memory_excluded)
     for row in rows:
         row.ranking_version_value = effective_ranking
         annotate_result_policy(row, args)
     rows = rows[: args.limit]
+    # Only callers that opt in (the Search CLI by default, Canonical Retrieve's
+    # query view) get the floor.  Reconciliation, benchmarks, and the Shadow
+    # telemetry ids above always see the full, unfloored checkpoint list.
+    relevance_floor_dropped = 0
+    if effective_ranking == CHECKPOINT_RANKING_VERSION and bool(
+        getattr(args, "relevance_floor", False)
+    ):
+        rows, relevance_floor_dropped = apply_relevance_floor(rows)
+    setattr(args, "_relevance_floor_dropped", relevance_floor_dropped)
     metadata_projection = apply_metadata_gate(rows)
     setattr(args, "_metadata_gate_projection", metadata_projection)
     backend_status = {
@@ -1897,7 +2188,6 @@ def run_search(args: argparse.Namespace) -> tuple[list[SearchResult], list[str],
         "zvec": str(getattr(args, "_zvec_status", "disabled" if not semantic_enabled else ("ok" if task_health.get("zvec") else "failed"))),
         "rg": "disabled",
     }
-    projection_health = index_projection_health()
     backend_status["index_projection"] = projection_health
     if projection_health["status"] != "ok":
         warnings.append("INDEX_PROJECTION_STALE" if projection_health["status"] == "stale"
@@ -2069,7 +2359,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--agent-id", default="", help="Filter all results by agent_id.")
     parser.add_argument(
         "--agent-scope",
-        choices=("codex", "claude", "shared"),
+        choices=(*agent_hosts.AGENT_HOSTS, "shared"),
         default="",
         help="Return shared memories plus memories scoped to this Agent.",
     )
@@ -2089,6 +2379,26 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--include-supporting", action="store_true", help="Include templates and directory indexes.")
     parser.add_argument(
+        "--no-relevance-floor",
+        dest="relevance_floor",
+        action="store_false",
+        default=True,
+        help=(
+            "Return every checkpoint match up to --limit. By default rows scoring "
+            "below half of the best match are dropped."
+        ),
+    )
+    parser.add_argument(
+        "--include-user-memory",
+        dest="exclude_user_memory",
+        action="store_false",
+        default=True,
+        help=(
+            "Also return documents under 用户记忆/. By default they are left out "
+            "because Agents read them directly by path."
+        ),
+    )
+    parser.add_argument(
         "--redact-legacy-logs",
         action="store_true",
         help="Irreversibly redact legacy raw search queries while retaining hashes and lengths.",
@@ -2097,6 +2407,12 @@ def parse_args() -> argparse.Namespace:
     if args.query_stdin:
         if args.search or args.query:
             parser.error("--query-stdin cannot be combined with an argv query")
+        try:
+            interactive = bool(sys.stdin is not None and sys.stdin.isatty())
+        except (AttributeError, ValueError, OSError):
+            interactive = False
+        if interactive:
+            parser.error("--query-stdin reads the query from standard input; pipe it in, e.g. printf '%s' '<query>' | memoryctl ...")
         payload = sys.stdin.buffer.read(64 * 1024 + 1)
         if len(payload) > 64 * 1024:
             parser.error("stdin query is too large")
@@ -2245,6 +2561,16 @@ def main() -> int:
             "backend_status": getattr(args, "_backend_status", {}),
             "degraded": bool(getattr(args, "_degraded", False) or failure_reason),
             "metadata_gate": getattr(args, "_metadata_gate_projection", {}),
+            "relevance_floor": {
+                "applied": bool(getattr(args, "relevance_floor", False))
+                and getattr(args, "_effective_ranking_version", "") == CHECKPOINT_RANKING_VERSION,
+                "ratio": RELEVANCE_FLOOR_RATIO,
+                "dropped": int(getattr(args, "_relevance_floor_dropped", 0) or 0),
+            },
+            "user_memory": {
+                "excluded": user_memory_exclusion_active(args),
+                "dropped": int(getattr(args, "_user_memory_excluded", 0) or 0),
+            },
             # A hard backend contract failure never returns candidates that a
             # caller could accidentally treat as a successful required query.
             "results": [] if failure_reason else [row.to_dict() for row in rows],

@@ -1,34 +1,33 @@
-# Agent Memory Vault：Claude Code、Codex 与 Ailu 共享记忆层
+# Mote
 
-[English](./README.md) | **简体中文**
+**Claude Code、Codex 和 Antigravity 共用的项目记忆库。**
 
-这是一个可由 Claude Code、Codex 与 Ailu 共用的长期记忆库模板。它把普通 Markdown 文件当作唯一长期事实源，用 SQLite 建全库索引，并用路径租约、单调 fencing token、CAS、Git 回执和 closeout 解决同文件并发写入。需要语义检索时，也可以额外启用本地 EmbeddingGemma + Zvec 向量旁路。
+[English](./README.md) | **简体中文** · [快速开始](#快速开始) · [核心结构](#核心结构) · [隐私说明](./docs/privacy.md)
 
-这个仓库只包含模板、脚本和假示例，不应该包含你的真实记忆、真实路径、API key、私人项目名或聊天原文。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 
-所有运行入口都使用平台中立命名：配置使用 `AGENT_MEMORY_*`，脚本使用 `agent_memory_*`，统一命令为 `memoryctl`。仓库不提供旧名称兼容脚本或环境变量回退。
+换个工具，也能接着上次的决定往下做。Mote 把项目决策、个人偏好和工作进度保存在本地的 Markdown 文件里，用任意编辑器就能查看。
+
+> **“演出从 10 月 16 日改到 10 月 17 日。”**
+>
+> 你让 Codex 记下改期的决定。后来用 Claude Code 改票面，它可以查到新日期。再用 Antigravity 更新场馆大屏上的排期时，也能对照同一份记录。
 
 ## 它解决什么问题
 
-- 让 Claude Code 与 Codex 每次开始重要任务时，读取同一份相关长期记忆。
-- 让每次任务结束时，把稳定事实、项目状态、工作流和 Agent 经验沉淀到 Markdown。
-- 让 Markdown 仍然是源文件，SQLite 只做索引和搜索，Obsidian 只是可选的查看和编辑方式。
-- 可选增加向量检索：只记得大概意思时，用 embedding + Zvec 找到相关 Markdown，再回读原文。
-- 把真实信息留在本地私有 vault，模板只提供结构和方法。
+- **接着上次的进度做。** 用 SQLite 全文搜索找到相关段落，再回到 Markdown 核对原文。需要按意思查找时，可以启用 EmbeddingGemma 和 Zvec，在本机做语义检索。
+- **看清每次修改。** Git 保留每篇笔记的修改历史，你可以查看差异，也可以恢复到之前的版本。
+- **避免并发覆盖。** 写入前，Mote 会检查笔记是否仍是这个 Agent 读到的版本。每次成功写入都有回执。
 
-## 是否必须安装 Obsidian？
-
-不必须。
-
-这个项目本质上是一个 Markdown 文件夹 + SQLite 索引脚本。你可以直接用 Codex、VS Code 或任意文本编辑器管理它。
-
-如果你想用更舒服的笔记界面查看、编辑和搜索这些 Markdown 文件，可以安装 Obsidian，然后把生成出来的记忆库文件夹作为一个 Obsidian vault 打开。
+私人记忆库与这个公开仓库分开存放。仓库提供脚本、模板和虚构示例。想用 Obsidian 时，直接打开本地记忆库目录即可。
 
 ## 核心结构
 
+配置使用 `AGENT_MEMORY_*`，脚本使用 `agent_memory_*`，统一命令为 `memoryctl`。仓库不提供旧名称兼容脚本或环境变量回退。
+
 ```text
 templates/vault/
-  AGENTS.md              # 两端共享的读取和写入规则
+  AGENTS.md              # 三端共享的读取和写入规则
   INDEX.md               # 记忆路由索引
   用户记忆/              # 用户偏好、边界、长期画像
   项目/                  # 项目级状态和结论
@@ -61,7 +60,7 @@ scripts/
   agent_memory_stop_hook.py
                           # 可选 Stop 自动 closeout；不接管周审计
   install_runtime.py     # 把当前 Git 版本安装为可校验的本机 Runtime
-  memoryctl               # Claude/Codex 共用的平台中立命令入口
+  memoryctl               # 三端共用的命令入口
   agent_memory_zvec_index.py
   agent_memory_retrieval_benchmark.py
   agent_memory_decision_outcomes.py
@@ -70,6 +69,13 @@ scripts/
 ```
 
 ## 快速开始
+
+请先安装 Python 3.10+ 和 Git。克隆源码后，在仓库根目录执行后续命令。请把私人记忆库放在仓库之外的独立目录里。
+
+```bash
+git clone https://github.com/mcncarl/Mote.git
+cd Mote
+```
 
 macOS/Linux 推荐先只读 plan，再显式一次 apply；宿主 Hook 必须明确选择。下面示例明确不安装 Hook：
 
@@ -87,7 +93,7 @@ python3 scripts/install-posix.py --apply \
 
 升级时，按 plan 要求把 `disposition_template` 另存为私有、已审阅 JSON，并传入全新的
 `--config-backup`、`--state-backup` 和 `--disposition-file`。要安装生命周期 Hook，就把
-`--no-host-hooks` 换成 `--host codex` 和/或 `--host claude`，并提供新的
+`--no-host-hooks` 换成 `--host codex`、`--host claude`、`--host antigravity` 中的任意几个，并提供新的
 `--hook-backup-dir`。任一步失败都会保持 Runtime 非 ready。以下长命令只用于需要逐阶段执行
 底层原语的维护场景。
 
@@ -101,8 +107,6 @@ ready 后，要求 Vault 内全部 Markdown clean 且与 HEAD 精确绑定，再
 `bootstrap.py` 序列仅适用于 fresh，不能用于升级：
 
 ```bash
-git clone https://github.com/mcncarl/agent-memory-vault.git
-cd agent-memory-vault
 python3 scripts/install_runtime.py --config-root "$HOME/.config/agent-memory"
 test ! -e "$HOME/.config/agent-memory/config/agent-memory.toml" && \
   cp config/agent-memory.example.toml "$HOME/.config/agent-memory/config/agent-memory.toml"
@@ -158,18 +162,25 @@ python3 scripts/install_runtime.py --config-root "$HOME/.config/agent-memory"
   --config-root "$HOME/.config/agent-memory" --verify --json
 ```
 
-## Claude Code、Codex 与 Ailu 共用
+## Claude Code、Codex 与 Antigravity 共用
 
 保持一个 Markdown vault、一个 Git 基线、一个 state SQLite、一个可选 Zvec 和一个 audit 调度器。三个宿主只维护薄适配层：
 
 - Codex 的 `AGENTS.md` 指向 vault 规则。
 - Claude Code 的 `CLAUDE.md` 使用 `@/absolute/path/to/AGENTS.md` 导入同一规则。
 - Claude Code 原生 auto-memory 不要指向正式 vault；推荐关闭，或只把它当作非正式草稿层。
-- 三端通过 `memoryctl --actor codex|claude|ailu` 使用同一检索与 Write Gateway v2。
-- 自动写入 actor 只允许 `codex`、`claude`、`ailu`；未知 actor 统一拒绝。
+- 三端通过 `memoryctl --actor codex|claude|antigravity` 使用同一检索与 Write Gateway v2。
+- 自动写入 actor 只允许 `codex`、`claude`、`antigravity`；未知 actor 统一拒绝。宿主名单集中在 `scripts/agent_memory_hosts.py`。
+- Antigravity 的会话 ID 是它导出给 `run_command` 子进程的 `ANTIGRAVITY_CONVERSATION_ID`，也是 Hook 收到的 `conversationId`；`install-host-hooks --host antigravity` 会安装专用插件 `~/.gemini/config/plugins/agent-memory/`，其中只有一条 Stop 路由。详见 [docs/automation.md](docs/automation.md#antigravity)。
 
 ```bash
 scripts/memoryctl --actor claude search "项目状态" --limit 5
+
+# 一条命令完成网关写入与候选处置（--stdin 避免笔记正文进入进程参数；内部完整执行 read-target -> prepare -> apply + closeout 并校验回执哈希）：
+printf '%s\n' "已完成超时参数核验" | scripts/memw.py --actor claude note "项目/example.md" --stdin --section "当前有效摘要"
+scripts/memw.py --actor claude done --used 1
+
+# 或直接调用底层 JSON 写入网关：
 AGENT_MEMORY_SESSION_ID="host-session-id" \
 scripts/memoryctl --actor codex write read-target --json <<'JSON'
 {"schema_version":2,"target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project"}
@@ -250,10 +261,8 @@ scripts/memoryctl --actor codex search "部署边界" \
 `retrieve` 再次核对当前 Markdown：
 
 ```bash
-AGENT_MEMORY_SESSION_ID="ailu-session-id" \
-scripts/memoryctl --actor ailu retrieve --json <<'JSON'
-{"schema_version":2,"query":"当前任务","app_id":"ailu","project_id":"example-project","max_results":5,"max_file_bytes":1048576,"max_total_bytes":4194304,"max_excerpt_bytes":12288}
-JSON
+scripts/memoryctl --actor codex retrieve "当前任务" \
+  --app-id example-app --current-project example-project --max-results 5 --json
 ```
 
 该命令不回显查询原文，只返回 `query_hash`；索引只负责提供候选，每个候选都要重新
@@ -261,10 +270,7 @@ JSON
 `status`/`agent_scope`/`app_id`/`project_id` 过滤和敏感内容检查。结果包含相对路径、
 当前文件 SHA-256、`verified_at`、Git HEAD、策略与实时核验提示，以及优先取自
 `## 当前有效摘要` 的有界 excerpt。单文件问题是结构化 warning；Vault 根目录或协议
-参数不安全时才整体失败。Ailu 固定要求 `app_id=ailu` 且 `project_id` 必填；它只能是一个
-实际项目 ID 或 `global`。`global` 只允许召回 `用户记忆/`，不接受 `shared`、逗号多项目或
-新的 unscoped 内容。查询只能从
-受控 stdin JSON 进入，不能出现在 argv。读取过程使用 `search --no-log` 等价的只读索引路径，不写
+参数不安全时才整体失败。读取过程使用 `search --no-log` 等价的只读索引路径，不写
 Markdown、SQLite 或搜索日志。
 
 Agent 读取长文时可先取当前标题树，再按节分页读取；section 必须携带 outline 返回的
@@ -303,16 +309,13 @@ Search/Retrieve 任务、required case 无回归、元数据 would-block 为零�
 `METADATA_RISK_CLASS_INVALID`、`METADATA_RISK_CLASS_DOWNGRADE` 三个稳定 code；
 影子证据只保存计数和指纹，不保存正文或查询。
 
-`ailu` 是运行 actor，不是事实断言者。中央入口只允许它调用 `retrieve`、`write` 和
-`version`；低级 `prewrite` / `intent` / `claim` / `closeout` / `check` 等全部 fail closed。
-`write prepare` 仍必须把 `asserted_by` 明确写成
-`user`、`claude`、`codex` 或 `opencode`，不能把应用名冒充信息来源。
+`write prepare` 必须把 `asserted_by` 明确写成 `user`、`codex`、`claude` 或
+`antigravity`；`opencode` 等其他值一律退回 `SOURCE_METADATA_INVALID`。
 
 ### Write Gateway v2 显式写入
 
-`write` 是 `codex`、`claude` 与 `ailu` 共用的唯一自动写入边界。请求/响应必须包含
-`schema_version: 2`，JSON 只从 stdin 传入。Ailu 必须生成自己的
-`AGENT_MEMORY_SESSION_ID`，不得继承外层 Codex/Claude 会话，也不能把 session 放进 argv。
+`write` 是 `codex`、`claude` 与 `antigravity` 共用的唯一自动写入边界。请求/响应必须包含
+`schema_version: 2`，JSON 只从 stdin 传入；会话来自各宿主自己的会话环境变量。
 
 构造 `UPDATE` 前必须先用 `read-target` 读取目标的完整当前内容，再在这份
 全文上编辑或追加。不能把 Agent 新回答直接当成整份目标，否则会丢掉
@@ -324,8 +327,8 @@ UTF-8 和 2 MiB 限制，并重新验证 active、shared、app/project scope 与
 
 ```bash
 AGENT_MEMORY_SESSION_ID="host-session-id" \
-scripts/memoryctl --actor ailu write read-target --json <<'JSON'
-{"schema_version":2,"target_relative_path":"用户记忆/example.md","app_id":"ailu","project_id":"global"}
+scripts/memoryctl --actor codex write read-target --json <<'JSON'
+{"schema_version":2,"target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project"}
 JSON
 ```
 
@@ -335,8 +338,8 @@ Markdown：
 
 ```bash
 AGENT_MEMORY_SESSION_ID="host-session-id" \
-scripts/memoryctl --actor ailu write prepare --json <<'JSON'
-{"schema_version":2,"summary":"durable preference summary","proposal_markdown":"---\nmemory_id: <read-target generated_memory_id>\nmemory_type: user_preference\ntrack: user\napp_id: ailu\nproject_id: global\nagent_scope: shared\nstatus: active\nrisk_class: ordinary\ntemporal_policy: stable\nreview_after_days: 365\n---\n\n# Example\n","target_relative_path":"用户记忆/example.md","app_id":"ailu","project_id":"global","read_token":"<read-target returned 64-hex>","source_class":"user_direct","knowledge_kind":"preference","asserted_by":"user","evidence_ref":"conversation:message-ref"}
+scripts/memoryctl --actor codex write prepare --json <<'JSON'
+{"schema_version":2,"summary":"durable project summary","proposal_markdown":"---\nmemory_id: <read-target generated_memory_id>\nmemory_type: project\ntrack: project\napp_id: example-app\nproject_id: example-project\nagent_scope: shared\nstatus: active\nrisk_class: ordinary\ntemporal_policy: stable\nreview_after_days: 365\n---\n\n# Example\n","target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project","read_token":"<read-target returned 64-hex>","source_class":"user_direct","knowledge_kind":"preference","asserted_by":"user","evidence_ref":"conversation:message-ref"}
 JSON
 ```
 
@@ -344,17 +347,16 @@ active 的项目、工作流和决策必须显式使用 `risk_class: ordinary` �
 `risk_class: action_sensitive`，不接受其他状态。决策、原子事实、
 `expiring`、带 `valid_until` 或 `事实-*.md` 的内容不能用 ordinary 降级；它们还必须
 提供 `fact_key`、`valid_from`、真实 `verified_at` 与 `evidence_ref`，不能编造到期日。
-Codex/Claude 的状态变化也走 Write Gateway v2 的
-`operation=status_transition`；Ailu 禁止状态转换。遇到稳定错误码时运行
+宿主的状态变化也走 Write Gateway v2 的
+`operation=status_transition`。遇到稳定错误码时运行
 `memoryctl --actor codex explain <reason_code> --json` 获取当前路线，不要复用旧的底层
 claim 指引。
 
 `prepare` 必须回传同一 session、目标、app/project scope 的 `read_token`。它在共享
 `closeout.lock` 内重读并比较 `exists`、raw/canonical hash 与 Git HEAD；缺 token 的
 `UPDATE` 和 `ADD` 都拒绝。read-target、prepare 与 proposal frontmatter 必须传相同的
-`project_id`。Ailu 只接受一个实际项目 ID 或 `global`，且 `global` 只允许 `用户记忆/`。
-新 proposal 必须显式写
-`status: active`、`agent_scope: shared` 和固定 app id。
+`project_id`。新 proposal 必须显式写
+`status: active`、`agent_scope: shared` 和与请求一致的 app id。
 
 返回只允许 `ADD` / `UPDATE` / `NOOP` / `MERGE_REQUIRED`。`prepared` 包含不可变的
 `proposal_id`、两种提案 hash、目标、基线和过期时间；`NOOP` 不写，
@@ -386,16 +388,16 @@ apply 完成文件 CAS 后先释放共享锁，再启动会重新取同一锁的
 幂等的。
 
 根治理文件 `AGENTS.md`、`README.md`、`STRUCTURE.md` 也使用同一网关，但允许无
-frontmatter；只允许 Codex/Claude 使用 `app_id=agent-memory`、
+frontmatter；只允许宿主（Codex、Claude、Antigravity）使用 `app_id=agent-memory`、
 `project_id=agent-memory-vault`。`INDEX.md` 是唯一例外：它是覆盖全部受治理 Markdown 的
 机器生成只读投影，只能在源文件 closeout 的同一个 Git 事务中更新。人工、编辑器或普通
 Gateway 直接写入都会返回 `GENERATED_FILE_READ_ONLY`；Doctor 要求 missing 和 broken 都为
-0。Ailu 不得写根治理文件。
+0。
 
 若人工或 Obsidian 已在网关外修改文件，自动 writer 不得覆盖。可以重新 read-target 后对
-当前版本准备新提案；也可以由 Codex/Claude 在精确用户授权下让 prepare 携带
+当前版本准备新提案；也可以由宿主在精确用户授权下让 prepare 携带
 `adopt_external: true`，且 proposal 必须与当前文件字节完全相同、文件确实偏离 Git HEAD。
-adopt 仍经过安全检查、对账、租约、fence、CAS、Git 与 closeout；Ailu 不自动 adopt。
+adopt 仍经过安全检查、对账、租约、fence、CAS、Git 与 closeout，不会自动 adopt。
 
 传入 `--current-project` 后，任何带有非 `global/shared` `project_id` 的记忆都受项目硬边界约束，不论它位于项目、工作流还是决策轨道。确实要借鉴别的项目时，必须再加 `--cross-project`，返回项会标成 `analogy_only`，只能参考，不能据此授权执行动作。没有 `project_id` 的内容按未限定共享参考处理；只有明确写成 `global` 或 `shared` 的内容才是全局共享。
 
@@ -448,7 +450,9 @@ audit 可以手动运行；自动运行只有每周日 10:30 的 canonical Launc
 <runtime>/.venv/bin/python -I -S <runtime>/scripts/memoryctl --actor human audit-autorun --reason manual --json
 ```
 
-当 7 天闸门真正到期时，autorun 会在内容 audit 后顺带运行一次只读 Doctor，把基础设施结果写到 `reports/latest-doctor.json`。因此远端备份滞后、旧会话认领、模型/Python 断链和 Hook 漂移不只靠人工发现；有内容 finding 或 Doctor 变黄时才通知。
+默认按本地每周日 10:30 开始的日历周去重，不再从上次完成时间机械等待满 168 小时；上周晚几秒完成或周中手动补审，都不会推迟下一次周日审计。排期不变，也不增加每日重试。
+
+autorun 先保存本次内容 audit 的报告和日志，再运行只读 Doctor，最后保存完整结果。内部对尚在运行的本次作业仅标记“待结束”，保留原始检查证据，不冒充退出成功；结束后的独立 Doctor、安装和转正验收仍要求真实退出码 0。内容成功和整次体检成功分别记录，真实故障不会被略过；近期失败后的 `skipped_recent` 也不会清成成功。详情见 [自动化生命周期](docs/automation.md)。
 
 全链路健康检查：
 

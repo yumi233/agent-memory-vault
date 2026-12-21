@@ -90,7 +90,7 @@ v2 产品模式下，来源安全和写入租约覆盖整个正式 Vault 的自�
 
 ## 3. Shared core and host adapters
 
-Claude Code 与 Codex 共用 Markdown、Git、SQLite、Zvec、closeout 和 audit。每个宿主只保留自己的规则入口与 Hook：Claude 使用 `CLAUDE.md` 导入共享 `AGENTS.md`，Codex 直接读取 `AGENTS.md`。
+Claude Code、Codex 与 Antigravity 共用 Markdown、Git、SQLite、Zvec、closeout 和 audit；宿主名单只维护在 `scripts/agent_memory_hosts.py`，它不属于 Shadow 排序核心文件。每个宿主只保留自己的规则入口与 Hook：Claude 使用 `CLAUDE.md` 导入共享 `AGENTS.md`，Codex 直接读取 `AGENTS.md`。
 
 普通事实默认 `agent_scope: shared`，这个字段决定可见范围；`agent_id` 只记录来源。`created_by` 和 `last_updated_by` 记录来源；closeout 日志另外记录 actor、trigger、session hash 和 run id。不要为每个 Agent 建独立 Git 基线或独立向量库。
 
@@ -134,6 +134,10 @@ status: active
 
 项目边界由 `project_id` 决定，而不是由目录或 `track` 决定。传入当前项目后，只要记忆带有非 `global/shared` 的项目标识，就只在对应项目返回；显式请求跨项目时也只能标为类比线索。没有项目标识的内容是未限定共享参考，只有明确标成 `global` 或 `shared` 才视为全局共享。无论哪条轨道，检索命中本身都不构成执行授权。
 
+相关度门槛只作用于给 Agent 看的结果：Search CLI 默认、Canonical Retrieve 的 query 视图，丢弃得分低于本次最佳结果一半的候选（`RELEVANCE_FLOOR_RATIO = 0.5`，仅 checkpoint 排序通道）。收尾对账（`--no-relevance-floor`）、检索基准和 Shadow 遥测始终看到不截断的列表；Hybrid v2 的 RRF 分数按名次计算，比例没有相关度含义，因此不设门槛。
+
+同一批给 Agent 看的结果默认不含 `用户记忆/`：偏好、画像、本机资料位置这几篇和大量无关提问都沾边（2026-11-17 的噪音探测里，它们和一篇归档文档合计占前五名位置的 8%）；入口规则已经要求 Agent 按路径直接读它们。显式 `--track user` 或 `--include-user-memory` 时照常返回。收尾对账（带 `--include-user-memory`）、写入前查重、检索基准和 Shadow 遥测仍看得到这些文档，查重范围不变。两种排序通道都适用，因为这是按目录过滤，不依赖分数。
+
 时间边界与召回边界也分开。`valid_until` 过期不会抹掉历史，搜索仍可返回它；结果会要求实时核验，避免把“过去正确”误当成“现在仍正确”。
 
 对会变化的关键事实，v1 采用“一条事实一个 Markdown 文件”的显式时间线。`fact_key` 定义稳定事实槽，`valid_from` 定义生效日，`supersedes` 只接受同 scope、同 key、日期向前的旧文件路径。索引将这些声明投影为 `memory_supersessions` 和 `memory_fact_states`；没有边的多个当前版本是 conflict，不按时间、相似度或向量分数选胜者。默认搜索过滤 superseded，canonical retrieve 重新核验 Markdown 哈希；`--as-of` 才按历史日期解析。后继版本过期不会让前任复活。
@@ -162,11 +166,6 @@ frontmatter。每个候选都通过 `agent_memory_intent.canonical_target` 的�
 agent scope、app、project、risk class 与时态策略。`pending_verification` 默认可发现但
 不可授权；`outdated`/`archived` 只有显式历史模式才返回。
 
-对 `ailu`，app id 是 Runtime client registry 固定的中央边界而不是可选筛选器。项目
-请求只返回精确项目；省略项目的创作请求只返回同 app 的 global/shared/unscoped
-内容。该 actor 的查询只从 stdin JSON 进入，中央 `memoryctl` 不接受 argv query，且
-只暴露 `retrieve`、`write`、`version`。
-
 输出只保留相对路径、当前内容 hash、验证/时效策略、Git HEAD 和有字节上限的 excerpt；
 查询只保留规范化 SHA-256。单个 stale/missing/oversized/invalid 候选不会拖垮整次读取，
 而是成为不含绝对路径和正文的结构化 warning。Vault 根目录不可用或参数协议不安全才
@@ -187,12 +186,20 @@ Markdown；canonical retrieve 自动写入非阻断的 `memory_id + current cont
 适用性主分母只采用人工或独立模型标注。v4 安装默认启用该功能，迁移纯加法；回滚只停止写入，
 不删除表或历史行。
 
+普通候选用途缺口与安全故障分开：`returned_without_disposition`、
+`opened_without_disposition`、`tasks_with_missing_disposition` 单独存在时，Doctor
+标记 `warn` 并保留原始计数；schema、隐私、分母、采用未回读及旧版本未核验等故障仍为
+`fail`。`task_completed=success` 只代表任务完成，不声明所有用途已知。
+`observe pending` 只读当前 actor/宿主任务的候选与处置顺序，包含未完成轮次；不生成
+task_seen、搜索、回读或用途事件。缺身份返回 unavailable，不生成临时任务冒充空清单。
+未知用途不会自动归类。既有 Shadow 证明、缺口与验收规则保持原样。
+
 ### Canonical host write boundary
 
 `agent_memory_write.py` 把宿主 UI 的正式记忆写入压成 `read-target` /
 `prepare` / `apply` / `cancel` 状态转换。请求正文只经 stdin 进入进程，全路径按
-client registry 中声明的宿主 session 授权。Ailu session 只从
-`AGENT_MEMORY_SESSION_ID` 环境变量读取；Codex/Claude 使用各自宿主 session 环境回退。
+`scripts/agent_memory_hosts.py` 中登记的宿主 session 授权；每个宿主先读
+`AGENT_MEMORY_SESSION_ID`，再回退到各自的宿主 session 环境变量。
 中央 wrapper 和子命令 parser 都拒绝把私密请求正文或显式 session 放进 argv，并拒绝
 argparse 长选项缩写。
 
@@ -204,7 +211,7 @@ read token。它不取全局写锁，也不写 state DB、
 Agent 回答代替旧文件。
 
 `prepare` 必须带回该 read token；缺 token 或 read 后发生的内容、存在性、scope、Git
-HEAD 漂移都会在 Ailu 写锁内作为 stale CAS 拒绝，ADD 的 missing token 也不能抢占
+HEAD 漂移都会在全局写锁内作为 stale CAS 拒绝，ADD 的 missing token 也不能抢占
 后来创建的文件。随后它先过 source safety，再从只读、不记录查询且 query 只走 stdin
 的检索路径取候选，并用
 canonical target 规则重新读取目标。它最多生成一个绑定 session、目标、Git
@@ -225,7 +232,7 @@ hard link 提供 no-replace 语义；UPDATE 通过 `renamex_np(RENAME_SWAP)`（m
 已等于 proposal 或发生其他变化时返回 `APPLY_RECOVERY_REQUIRED`。
 
 apply 派生的 closeout transport 单独创建 process group。timeout、取消或宿主 shutdown
-都执行 TERM → bounded wait → KILL → reap，并等到整个 group 消失后才让外层 Ailu
+都执行 TERM → bounded wait → KILL → reap，并等到整个 group 消失后才让外层
 写锁释放，避免遗留的 Git/index/Zvec 孙进程晚到写入。
 
 ## 7. Closeout and audit loop
@@ -268,3 +275,9 @@ The seven-day denominator excludes benchmark, canary, test, migration, and synth
 Historical shadow failures are never edited or resolved in place. After the underlying corpus has been governed, only the migration actor may run `shadow restart --benchmark-file ... --supersede-epoch ...` to append an immutable child epoch bound to the same Runtime, config, dataset, required-case set, exact parent, and SQLite ledger high-watermarks. The parent chain is validated fail-closed against forks, cycles, unknown parents, cross-binding reuse, future timestamps, and stale heads. Status and cutover use only evidence created after the current epoch watermark, so a restart requires a fresh three-run benchmark, canary, real-task denominator, and complete seven-day window while continuing to report every superseded epoch as historical evidence.
 
 The production Search path rejects direct Hybrid v2 activation without a valid cutover attestation. Stop likewise treats `stale_adoption_enforcement=enforce` as shadow unless the same attestation validates, and Search/Retrieve treat `metadata_enforcement=enforce` as shadow until that same evidence verifies. Cutover is a migration-only, single-config-file atomic transition that changes ranking, stale-adoption, and metadata enforcement together, with a unique non-overwriting backup and a digest of private gate evidence; any failed verification restores the prior bytes while retaining evidence.
+
+### Runtime upgrades under an active cutover
+
+A cutover is bound to the Runtime that passed its gate. Installing any other Runtime under it would make every production Hybrid v2 read fail closed, so the source `config-plan` reports `runtime_upgrade_transition` and the POSIX installer refuses an upgrade (plan `blocked`, apply stops before any backup or Runtime write) until the cutover has been rolled back on the installed Runtime with `shadow rollback`. Doctor's `shadow_lifecycle` fails when `ranking_version = "hybrid-v2"` but the cutover no longer verifies.
+
+After the upgrade, the operator either starts a new seven-day period (`shadow start`) or carries the earlier gate forward. Carry-forward is allowed only when every ranking-core file (`agent_memory_search.py`, `agent_memory_retrieve.py`, `agent_memory_index.py`, `agent_memory_zvec_index.py`, `agent_memory_embedding_worker.py`, `agent_memory_safety.py`, `agent_memory_intent.py`) and `requirements-vector.lock` are byte-identical to the gated Runtime, compared through the previous manifest that the installer kept in its `runtime-tx-*` backup. On the new Runtime, under the published shadow-mode baseline, run `memoryctl --actor migration retrieval-benchmark --benchmark-file <same-private-dataset> --runs 3 --attest-carryforward`, then `memoryctl --actor migration shadow carryforward --rolled-back-config <rollback backup> --previous-manifest <runtime-tx backup>/config/runtime-manifest.json --config-backup <new-private-path>`. The command requires the previous Runtime's rollback attestation for exactly that cutover config, the dataset pinned by the original `shadow start`, a passing three-run benchmark recorded after this installation, and a fresh stale-adoption canary. It then writes immutable `cutover-carryforward` evidence linked by digest to its parent and to the original seven-day `cutover-gate`, and applies the same single-file transform bound to the new Runtime. Verification walks that chain on every check. The original seven-day real-traffic metrics are inherited, not re-measured; a ranking-core change always requires a new shadow period. The carried cutover can be rolled back with the existing `shadow rollback`.

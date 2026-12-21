@@ -72,6 +72,9 @@ class StopHookProtocolTests(unittest.TestCase):
         )
         self.task_completed.start()
         self.addCleanup(self.task_completed.stop)
+        self.pending_usage = mock.patch.object(self.module, "remind_usage_pending")
+        self.pending_usage.start()
+        self.addCleanup(self.pending_usage.stop)
 
     def test_claude_failure_blocks_with_json(self) -> None:
         stdout = io.StringIO()
@@ -478,6 +481,93 @@ class StopHookProtocolTests(unittest.TestCase):
         self.assertEqual(returncode, 0)
         closeout.assert_called_once()
 
+    def run_with_expired_claim(
+        self,
+        *,
+        owner_session: str,
+        dirty: bool,
+        current_live: bool = False,
+    ) -> tuple[int, str, mock.Mock, mock.Mock]:
+        if not hasattr(self, "stamp_temp"):
+            self.stamp_temp = tempfile.TemporaryDirectory()
+            self.addCleanup(self.stamp_temp.cleanup)
+        stamp_root = Path(self.stamp_temp.name).resolve()
+        expired_path = Path("/tmp/expired-committed.md").resolve()
+        live_path = Path("/tmp/own-live.md").resolve()
+        args = types.SimpleNamespace(
+            actor="codex", protocol="codex", event="stop-hook",
+            non_blocking=False, auto_closeout=True, timeout=300,
+        )
+        expired = {
+            "path": str(expired_path), "rel_path": "项目/expired.md",
+            "lease_state": "lease_expired", "actor": "claude",
+            "session_hash": self.module.claim_session_hash(owner_session),
+            "intent_id": "a" * 32,
+        }
+        if owner_session == "codex-session":
+            expired["actor"] = "codex"
+        live = {"path": str(live_path), "rel_path": "项目/live.md", "lease_state": "live"}
+        own_rows = ([live] if current_live else []) + (
+            [expired] if owner_session == "codex-session" else []
+        )
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self.module, "parse_args", return_value=args),
+            mock.patch.object(self.module, "read_payload", return_value={"session_id": "codex-session"}),
+            mock.patch.object(
+                self.module, "pending_paths",
+                return_value=[expired_path, *([live_path] if current_live else [])],
+            ),
+            mock.patch.object(self.module, "dirty_paths", return_value=[expired_path] if dirty else []),
+            mock.patch.object(self.module, "active_claim_lease_rows", return_value=own_rows),
+            mock.patch.object(
+                self.module, "all_active_claim_lease_rows",
+                return_value=[expired, *([live] if current_live else [])],
+            ),
+            mock.patch.object(self.module, "run_closeout", return_value={"status": "ok"}) as closeout,
+            mock.patch.object(self.module, "notify") as notified,
+            mock.patch.object(self.module, "STAMP_ROOT", stamp_root / "hooks"),
+            mock.patch.object(self.module, "CONFIG_ROOT", stamp_root),
+            contextlib.redirect_stderr(stderr),
+        ):
+            returncode = self.module.main()
+        return returncode, stderr.getvalue(), closeout, notified
+
+    def test_other_sessions_expired_committed_write_does_not_fail_this_stop(self) -> None:
+        returncode, stderr, closeout, notified = self.run_with_expired_claim(
+            owner_session="other-session", dirty=False,
+        )
+        self.assertEqual(returncode, 0)
+        self.assertIn("non-blocking", stderr)
+        self.assertIn("committed-recovery-plan", stderr)
+        self.assertNotIn("states=lease_expired", stderr)
+        closeout.assert_not_called()
+        notified.assert_called_once()
+        # The desktop notice is once per set of expired writes.
+        _, _, _, notified_again = self.run_with_expired_claim(
+            owner_session="other-session", dirty=False,
+        )
+        notified_again.assert_not_called()
+
+    def test_expired_committed_write_still_lets_this_session_close_out(self) -> None:
+        returncode, _, closeout, _ = self.run_with_expired_claim(
+            owner_session="other-session", dirty=False, current_live=True,
+        )
+        self.assertEqual(returncode, 0)
+        closeout.assert_called_once()
+
+    def test_expired_uncommitted_or_own_expired_write_still_fails_closed(self) -> None:
+        for owner, dirty in (("other-session", True), ("codex-session", False)):
+            with self.subTest(owner=owner, dirty=dirty):
+                returncode, stderr, closeout, _ = self.run_with_expired_claim(
+                    owner_session=owner, dirty=dirty,
+                )
+                self.assertEqual(returncode, 2)
+                self.assertIn("states=lease_expired", stderr)
+                # The agent is told the way out instead of retrying blindly.
+                self.assertIn("committed-recovery-plan", stderr)
+                closeout.assert_not_called()
+
     def test_terminal_intent_with_active_claim_blocks_even_when_clean(self) -> None:
         args = types.SimpleNamespace(
             actor="claude",
@@ -579,6 +669,112 @@ class StopHookGitBaselineTests(unittest.TestCase):
 
         self.note.write_text("# Agent Memory\n\nChanged again.\n", encoding="utf-8")
         self.assertEqual(self.module.pending_paths(), [self.note.resolve()])
+
+    def _delete_committed_note(self, name: str) -> tuple[Path, str, str]:
+        path = self.vault / name
+        content = f"# {name}\n".encode("utf-8")
+        path.write_bytes(content)
+        git(self.root, "add", f"Agent记忆/{name}")
+        git(self.root, "commit", "-qm", f"add {name}")
+        # The note existed at the observed baseline, as the Ailu documents did.
+        self.baseline = git(self.root, "rev-parse", "HEAD")
+        trash = self.root / ".Trash"
+        trash.mkdir(exist_ok=True)
+        path.replace(trash / name)
+        git(self.root, "add", "-u", f"Agent记忆/{name}")
+        git(self.root, "commit", "-qm", f"delete {name}")
+        return path, git(self.root, "rev-parse", "HEAD"), hashlib.sha256(content).hexdigest()
+
+    def _record_deletion(
+        self,
+        path: Path,
+        deletion_commit: str,
+        prior_sha256: str,
+        *,
+        actor: str = "human",
+        audit_row: bool = True,
+    ) -> None:
+        sentinel = f"deleted:{deletion_commit}:{prior_sha256}"
+        with contextlib.closing(sqlite3.connect(self.module.STATE_DB)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_file_observations "
+                "(path TEXT PRIMARY KEY, sha256 TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS memory_deletion_observations ("
+                "observation_id TEXT PRIMARY KEY, path TEXT NOT NULL, rel_path TEXT NOT NULL, "
+                "sentinel TEXT NOT NULL, actor TEXT NOT NULL, user_authorized INTEGER NOT NULL, "
+                "deletion_commit TEXT NOT NULL, parent_commit TEXT NOT NULL, "
+                "prior_sha256 TEXT NOT NULL, trash_sha256 TEXT NOT NULL, "
+                "trash_path_sha256 TEXT NOT NULL, evidence_ref_sha256 TEXT NOT NULL, "
+                "evidence_ref_length INTEGER NOT NULL, observed_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO memory_file_observations(path, sha256) VALUES (?, ?)",
+                (str(path), sentinel),
+            )
+            if audit_row:
+                conn.execute(
+                    "INSERT OR REPLACE INTO memory_deletion_observations VALUES "
+                    "(?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 12, ?)",
+                    (
+                        hashlib.sha256(str(path).encode("utf-8")).hexdigest(),
+                        str(path),
+                        path.relative_to(self.vault).as_posix(),
+                        sentinel,
+                        actor,
+                        deletion_commit,
+                        "a" * 40,
+                        prior_sha256,
+                        prior_sha256,
+                        "b" * 64,
+                        "e" * 64,
+                        "2026-11-29T00:00:00+00:00",
+                    ),
+                )
+
+    def _hold_baseline(self) -> None:
+        self.log_path.write_text(
+            json.dumps({"git_observed_through": self.baseline}) + "\n",
+            encoding="utf-8",
+        )
+
+    def test_audited_deletion_inside_held_window_is_observed(self) -> None:
+        # 2026-11-29: a validated claim held the baseline while 27 audited
+        # deletions landed; every session's Stop hook reported them unclaimed.
+        deleted, commit, prior = self._delete_committed_note("deleted.md")
+        self._hold_baseline()
+        self._record_deletion(deleted, commit, prior)
+
+        self.assertEqual(self.module.historical_paths(), [deleted.resolve()])
+        self.assertEqual(self.module.pending_paths(), [])
+
+    def test_sentinel_without_audit_row_stays_pending(self) -> None:
+        deleted, commit, prior = self._delete_committed_note("unaudited.md")
+        self._hold_baseline()
+        self._record_deletion(deleted, commit, prior, audit_row=False)
+
+        self.assertEqual(self.module.pending_paths(), [deleted.resolve()])
+
+    def test_non_human_deletion_audit_stays_pending(self) -> None:
+        deleted, commit, prior = self._delete_committed_note("agent-deleted.md")
+        self._hold_baseline()
+        self._record_deletion(deleted, commit, prior, actor="codex")
+
+        self.assertEqual(self.module.pending_paths(), [deleted.resolve()])
+
+    def test_older_deletion_audit_does_not_cover_a_later_redelete(self) -> None:
+        deleted, first_commit, prior = self._delete_committed_note("redeleted.md")
+        self._record_deletion(deleted, first_commit, prior)
+        self._hold_baseline()
+        deleted.write_bytes(b"# redeleted.md\n")
+        git(self.root, "add", "Agent记忆/redeleted.md")
+        git(self.root, "commit", "-qm", "restore")
+        deleted.replace(self.root / ".Trash" / "redeleted-second.md")
+        git(self.root, "add", "-u", "Agent记忆/redeleted.md")
+        git(self.root, "commit", "-qm", "delete again")
+
+        self.assertEqual(self.module.pending_paths(), [deleted.resolve()])
 
 
 if __name__ == "__main__":

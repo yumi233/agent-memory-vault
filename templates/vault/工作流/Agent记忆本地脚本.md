@@ -32,7 +32,8 @@ keywords:
 - `agent_memory_closeout.py`：任务结束收尾，负责检查、对账、刷新索引和可选 scoped commit；不接管周审计。
 - `agent_memory_claim.py`：把当前 live intent 投影为会话 claim，并在单个事务里批量写 receipt、observation 与完成状态。
 - `agent_memory_intent.py`：为每个 canonical path 建立唯一 lease、单调 fencing token、内容绑定批准和不可变回执。
-- `agent_memory_write.py`：Codex、Claude、Ailu 共用的 `read-target → prepare → apply/cancel` 正式写入网关。
+- `agent_memory_write.py`：Codex、Claude、Antigravity 共用的 `read-target → prepare → apply/cancel` 正式写入网关。
+- `memw.py`：面向三端 Agent 的高层单命令写入与用途登记封装（`note` 支持 `--stdin` 标准输入追加带日期条目、跨机 SSH 始终经标准输入管道传递正文；`write` 提交带初始哈希钉死的完整提案或 `--ops` 修改；`done` 一键登记检索候选用途；`read` 读取目标原文），底层完整走 Write Gateway v2 并强制校验终态回执哈希。
 - `agent_memory_migrate.py`：state v4 的只读 plan、fresh init、带不可覆盖备份的 apply、只读 verify 和显式 ready 发布。
 - `agent_memory_audit.py`：定期体检，发现过期记忆、重复标题、open-loop 噪声和已过时状态。
 - `agent_memory_audit_autorun.py`：自动触发器，只在超过设定间隔时运行内容 audit，并顺带执行只读 Doctor，把基础设施健康报告写入 `latest-doctor.json`。
@@ -107,9 +108,8 @@ read token、来源/知识类型/证据引用，只获取唯一 path lease 与�
 closeout 在同一锁域中重新检查 live lease、fence、raw bytes 与 Git blob，并以一个数据库事务
 批量完成 receipt、observation、claim 与 intent；任一项失败则全部回滚。
 
-Ailu 固定 `app_id=ailu`，`project_id` 必须是单个实际项目或 `global`，global 只写
-`用户记忆/`，且不能写根治理文件。根 `AGENTS.md`、`README.md`、`STRUCTURE.md` 只允许
-Codex/Claude 在 agent-memory governance scope 下通过同一网关写入。`INDEX.md` 是机器生成
+根 `AGENTS.md`、`README.md`、`STRUCTURE.md` 只允许
+宿主（Codex、Claude、Antigravity）在 agent-memory governance scope 下通过同一网关写入。`INDEX.md` 是机器生成
 只读投影，只能由 closeout 与源文件在同一个 Git 事务里刷新；直接写入返回
 `GENERATED_FILE_READ_ONLY`。
 

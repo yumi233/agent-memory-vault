@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
     RUNTIME_RELEASE_VERSION,
     WRITE_GATEWAY_CAPABILITIES,
@@ -76,6 +77,7 @@ CORE_FILES = (
     "agent_memory_generated_index_capability.py",
     "agent_memory_index.py",
     "agent_memory_host_automation.py",
+    "agent_memory_hosts.py",
     "agent_memory_intent.py",
     "agent_memory_lock.py",
     "agent_memory_migrate.py",
@@ -100,6 +102,7 @@ CORE_FILES = (
     "install_runtime.py",
     "install-windows.ps1",
     "memoryctl",
+    "memw.py",
     "stop-hook.ps1",
 )
 SUPPORT_FILES = (
@@ -564,7 +567,12 @@ def _authenticated_existing_runtime_python(config_root: Path, python: Path) -> d
         or manifest.get("runtime_api_version") != 2
         or manifest.get("writer_protocol_version") != 2
         or manifest.get("state_schema_required") != STATE_SCHEMA_VERSION
-        or manifest.get("canonical_actors") != ["codex", "claude", "ailu"]
+        # An existing managed Runtime may carry the exact former gateway list;
+        # the upgrade writes the current list into the new manifest.
+        or not (
+            agent_hosts.is_current_canonical_writer_list(manifest.get("canonical_actors"))
+            or agent_hosts.is_previous_canonical_writer_list(manifest.get("canonical_actors"))
+        )
         or manifest.get("capabilities")
         != {"write_gateway": WRITE_GATEWAY_CAPABILITIES}
         or absolute_path(str(manifest.get("runtime_root", ""))) != absolute_path(config_root)
@@ -1198,7 +1206,7 @@ def expected_manifest(config_root: Path, anchor: dict[str, Any] | None = None) -
         "runtime_api_version": 2,
         "state_schema_required": STATE_SCHEMA_VERSION,
         "writer_protocol_version": 2,
-        "canonical_actors": ["codex", "claude", "ailu"],
+        "canonical_actors": list(agent_hosts.CANONICAL_WRITER_ACTORS),
         "capabilities": {"write_gateway": WRITE_GATEWAY_CAPABILITIES},
         "installed_at": utc_now(),
         "source_repo": str(REPO_ROOT),
@@ -2523,7 +2531,7 @@ def verify(config_root: Path) -> dict[str, Any]:
         and manifest.get("runtime_api_version") == 2
         and manifest.get("writer_protocol_version") == 2
         and manifest.get("state_schema_required") == STATE_SCHEMA_VERSION
-        and manifest.get("canonical_actors") == ["codex", "claude", "ailu"]
+        and manifest.get("canonical_actors") == list(agent_hosts.CANONICAL_WRITER_ACTORS)
         and manifest.get("capabilities")
         == {"write_gateway": WRITE_GATEWAY_CAPABILITIES}
         and isinstance(manifest.get("file_modes"), dict)

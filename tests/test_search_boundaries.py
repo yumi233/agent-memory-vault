@@ -117,7 +117,7 @@ class SearchBoundaryTests(unittest.TestCase):
                 search.enforce_runtime_actor_scope(conflict)
         self.assertEqual(caught.exception.reason_code, search.SEARCH_ACTOR_SCOPE_CONFLICT)
 
-    def test_raw_ailu_search_and_actor_conflict_fail_before_query_disclosure(self) -> None:
+    def test_unknown_search_actor_and_actor_conflict_fail_before_query_disclosure(self) -> None:
         namespace = args(
             query="private-query-must-not-leak",
             json=True,
@@ -141,11 +141,13 @@ class SearchBoundaryTests(unittest.TestCase):
             search.SEARCH_ACTOR_SCOPE_CONFLICT,
         )
 
-        raw_ailu = args(agent_scope="")
-        with mock.patch.dict(os.environ, {"MEMORY_ACTOR": "ailu"}):
-            with self.assertRaises(search.SearchProtocolError) as caught:
-                search.enforce_runtime_actor_scope(raw_ailu)
-        self.assertEqual(caught.exception.reason_code, search.AILU_SEARCH_DISABLED)
+        # The retired Ailu client, like any unknown identity, gets no unscoped
+        # Search visibility.
+        for unknown in ("ailu", "retired-client"):
+            with self.subTest(actor=unknown), mock.patch.dict(os.environ, {"MEMORY_ACTOR": unknown}):
+                with self.assertRaises(search.SearchProtocolError) as caught:
+                    search.enforce_runtime_actor_scope(args(agent_scope=""))
+                self.assertEqual(caught.exception.reason_code, search.SEARCH_ACTOR_UNSUPPORTED)
 
     def test_hybrid_v2_fuses_backends_by_stable_memory_id(self) -> None:
         memory_id = "a" * 64

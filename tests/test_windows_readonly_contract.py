@@ -25,7 +25,7 @@ class WindowsReadOnlyContractTests(unittest.TestCase):
                     mock.patch.object(
                         sys,
                         "argv",
-                        ["memoryctl", "--actor", "ailu", "write", action, "--json"],
+                        ["memoryctl", "--actor", "codex", "write", action, "--json"],
                     ),
                     contextlib.redirect_stdout(stdout),
                 ):
@@ -52,7 +52,7 @@ class WindowsReadOnlyContractTests(unittest.TestCase):
                     mock.patch.object(
                         sys,
                         "argv",
-                        ["agent_memory_write.py", "--actor", "ailu", "--json", action],
+                        ["agent_memory_write.py", "--actor", "codex", "--json", action],
                     ),
                     contextlib.redirect_stdout(stdout),
                 ):

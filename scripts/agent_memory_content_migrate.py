@@ -28,6 +28,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+import agent_memory_hosts as agent_hosts
 import agent_memory_confirmation_capability as confirmation_capability
 import agent_memory_closeout as memory_closeout
 import agent_memory_index as memory_index
@@ -74,7 +75,7 @@ ATOMIC_FACT_GAP_FIELDS = {
     "evidence_provenance",
 }
 GOVERNANCE_OWNER_LANE_POLICY = "agent_scope_owner_v1"
-GOVERNANCE_OWNER_SCOPES = {"shared", "codex", "claude"}
+GOVERNANCE_OWNER_SCOPES = set(agent_hosts.AGENT_SCOPES)
 PREFLIGHT_GOVERNANCE_DEBT_SCHEMA_VERSION = 1
 
 
@@ -155,8 +156,8 @@ def _governance_owner_actor(record: dict[str, Any]) -> str:
     scope = _normalized_agent_scope(record.get("requested_agent_scope"))
     if scope in {"shared", "codex"}:
         return "codex"
-    if scope == "claude":
-        return "claude"
+    if scope in agent_hosts.AGENT_HOST_SET:
+        return scope
     return ""
 
 
@@ -677,7 +678,7 @@ def _project_validated_governance_binding(
 ) -> dict[str, Any]:
     """Project one already-validated complete Doctor binding into its owner lane."""
 
-    if actor not in {"codex", "claude"}:
+    if actor not in agent_hosts.AGENT_HOST_SET:
         raise ContentMigrationError("ACTOR_FORBIDDEN", "arguments")
     if mode not in {GOVERNANCE_V4_MODE, RISK_V4_MODE}:
         raise ContentMigrationError("MIGRATION_MODE_INVALID", "arguments")
@@ -800,7 +801,7 @@ def _validate_projected_governance_binding(
 ) -> dict[str, Any]:
     """Validate a private review projection without treating it as full Doctor output."""
 
-    if actor not in {"codex", "claude"}:
+    if actor not in agent_hosts.AGENT_HOST_SET:
         raise ContentMigrationError("REVIEW_ACTOR_INVALID", "review")
     projection_keys = {
         "owner_lane_policy",
@@ -1757,7 +1758,7 @@ def validate_read_response(
 
 class MemoryctlClient:
     def __init__(self, *, actor: str, session_id: str, timeout: float = 900) -> None:
-        if actor not in {"codex", "claude"}:
+        if actor not in agent_hosts.AGENT_HOST_SET:
             raise ContentMigrationError("ACTOR_FORBIDDEN", "arguments")
         if not session_id.strip():
             raise ContentMigrationError("SESSION_REQUIRED", "arguments")
@@ -2002,7 +2003,7 @@ def _validate_legacy_review(review: dict[str, Any]) -> dict[str, Any]:
     if review.get("schema_version") != SCHEMA_VERSION or review.get("kind") != REVIEW_KIND:
         raise ContentMigrationError("REVIEW_SCHEMA_INVALID", "review")
     actor = review.get("actor")
-    if actor not in {"codex", "claude"}:
+    if actor not in agent_hosts.AGENT_HOST_SET:
         raise ContentMigrationError("REVIEW_ACTOR_INVALID", "review")
     if review.get("review_status") != "pending_user_confirmation":
         raise ContentMigrationError("REVIEW_STATUS_INVALID", "review")
@@ -2085,7 +2086,7 @@ def _validate_governance_review(review: dict[str, Any]) -> dict[str, Any]:
     if review.get("mode") != GOVERNANCE_V4_MODE:
         raise ContentMigrationError("REVIEW_MODE_INVALID", "review")
     actor = review.get("actor")
-    if actor not in {"codex", "claude"}:
+    if actor not in agent_hosts.AGENT_HOST_SET:
         raise ContentMigrationError("REVIEW_ACTOR_INVALID", "review")
     if review.get("review_status") != "pending_user_confirmation":
         raise ContentMigrationError("REVIEW_STATUS_INVALID", "review")
@@ -2197,7 +2198,7 @@ def _validate_risk_review(review: dict[str, Any]) -> dict[str, Any]:
         review.get("schema_version") != SCHEMA_VERSION
         or review.get("kind") != REVIEW_KIND
         or review.get("mode") != RISK_V4_MODE
-        or actor not in {"codex", "claude"}
+        or actor not in agent_hosts.AGENT_HOST_SET
         or review.get("review_status") != "pending_user_confirmation"
     ):
         raise ContentMigrationError("REVIEW_SCHEMA_INVALID", "review")
@@ -5044,7 +5045,7 @@ def run_apply(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Reviewed Agent Memory content migration", allow_abbrev=False)
-    parser.add_argument("--actor", choices=("codex", "claude"), default="codex")
+    parser.add_argument("--actor", choices=agent_hosts.AGENT_HOSTS, default="codex")
     parser.add_argument("--session-id", default="")
     parser.add_argument("--json", action="store_true")
     subparsers = parser.add_subparsers(dest="action", required=True)
@@ -5062,9 +5063,7 @@ def _session_id(args: argparse.Namespace) -> str:
     explicit = str(args.session_id or "").strip()
     if explicit:
         return explicit
-    keys = ("AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID") if args.actor == "codex" else (
-        "AGENT_MEMORY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID",
-    )
+    keys = agent_hosts.session_env_keys(args.actor)
     return next((os.environ[key].strip() for key in keys if os.environ.get(key, "").strip()), "")
 
 

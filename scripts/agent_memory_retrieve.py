@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 import agent_memory_index as memory_index
 import agent_memory_intent as memory_intent
@@ -40,7 +41,7 @@ GIT_ROOT = expand_path(env_value("GIT_ROOT", str(VAULT_ROOT)))
 
 WIRE_SCHEMA_VERSION = 2
 _SYNTHETIC_BENCHMARK_CAPABILITY = object()
-ACTORS = ("codex", "claude", "human", "migration", "test", "ailu")
+ACTORS = agent_hosts.ALL_ACTORS
 FORMAL_MEMORY_TOP_LEVELS = {"用户记忆", "项目", "工作流", "决策", "agent"}
 SUPPORTING_MEMORY_TYPES = {"routing", "directory_index", "template"}
 DEFAULT_MAX_RESULTS = 5
@@ -49,10 +50,6 @@ DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_EXCERPT_BYTES = 12 * 1024
 MAX_RESULTS_HARD_LIMIT = 100
 MAX_CANDIDATES_HARD_LIMIT = 2000
-MAX_REQUEST_BYTES = 64 * 1024
-MAX_QUERY_CHARS = 16_384
-AILU_ACTOR = "ailu"
-AILU_APP_ID = "ailu"
 PATH_TRACK_FLOORS = {"项目": "project", "工作流": "workflow", "决策": "decision"}
 PATH_MEMORY_TYPE_FLOORS = {"项目": "project", "工作流": "workflow", "决策": "decision"}
 ACTION_SENSITIVE_MEMORY_TYPES = {"fact", "atomic_fact", "current_fact"}
@@ -108,7 +105,7 @@ def assert_runtime_actor_identity(actor: str) -> None:
         "NFKC", os.environ.get("MEMORY_ACTOR", "").strip()
     ).casefold()
     requested = unicodedata.normalize("NFKC", actor.strip()).casefold()
-    if runtime_actor in {"codex", "claude", "ailu"} and requested != runtime_actor:
+    if runtime_actor in agent_hosts.CANONICAL_WRITER_ACTORS and requested != runtime_actor:
         raise RetrievalProtocolError("ACTOR_IDENTITY_CONFLICT")
 
 
@@ -245,28 +242,6 @@ def _normalized_identifier(raw: str) -> str:
     return unicodedata.normalize("NFKC", raw.strip()).casefold()
 
 
-def validate_ailu_scope_request(app_id: str, project_id: str) -> tuple[str, str]:
-    """Return the canonical Ailu scope or fail before candidate discovery.
-
-    The app boundary is fixed centrally and every request selects exactly one
-    project. ``global`` is an explicit project scope; omitted, ``shared``, and
-    comma-separated scopes fail closed instead of becoming an implicit shared
-    channel.
-    """
-
-    normalized_app = _normalized_identifier(app_id)
-    if not normalized_app:
-        raise RetrievalProtocolError("APP_ID_REQUIRED")
-    if normalized_app != AILU_APP_ID:
-        raise RetrievalProtocolError("APP_ID_UNSUPPORTED")
-    normalized_project = _normalized_identifier(project_id)
-    if not normalized_project:
-        raise RetrievalProtocolError("PROJECT_ID_REQUIRED")
-    if normalized_project == "shared" or "," in normalized_project:
-        raise RetrievalProtocolError("PROJECT_ID_INVALID")
-    return AILU_APP_ID, normalized_project
-
-
 def _field_matches(expected: str, actual: str) -> bool:
     wanted = unicodedata.normalize("NFKC", expected.strip()).casefold()
     return bool(wanted) and wanted in _normalized_values(actual)
@@ -338,11 +313,14 @@ def _search_namespace(
     semantic_mode: str = memory_search.DEFAULT_SEMANTIC_MODE,
     cross_project: bool = False,
     include_inactive: bool = False,
+    relevance_floor: bool = False,
+    exclude_user_memory: bool = False,
 ) -> Namespace:
-    application_client = actor == AILU_ACTOR
     return Namespace(
         query=query,
         limit=limit,
+        relevance_floor=relevance_floor,
+        exclude_user_memory=exclude_user_memory,
         no_zvec=semantic_mode == "off",
         semantic_mode=semantic_mode,
         ranking_version=memory_search.DEFAULT_RANKING_VERSION,
@@ -361,14 +339,14 @@ def _search_namespace(
         rg_timeout=1,
         track="",
         memory_type="",
-        project_id=project_id if application_client and project_id else "",
+        project_id="",
         current_project=project_id,
-        cross_project=cross_project if not application_client else False,
+        cross_project=cross_project,
         as_of=as_of,
         user_id="",
         agent_id="",
-        agent_scope="shared" if application_client else "",
-        app_id=app_id if application_client else "",
+        agent_scope="",
+        app_id="",
         session_id="",
         status="",
         has_open_loop=False,
@@ -398,12 +376,12 @@ def _run_candidate_search(
     semantic_mode: str = memory_search.DEFAULT_SEMANTIC_MODE,
     cross_project: bool = False,
     include_inactive: bool = False,
+    relevance_floor: bool = False,
+    exclude_user_memory: bool = False,
 ) -> tuple[list[Any], list[str], Namespace]:
     """Run the private in-process candidate lane used by Retrieve/Writer.
 
-    In particular, Ailu must never gain access to the raw Search CLI.  Its
-    canonical Retrieve and confirmed Writer can still discover candidates by
-    using this namespace, whose private actor marker is constructed from the
+    The namespace's private actor marker is constructed from the
     already-authenticated caller rather than from user-controlled argv.
     """
 
@@ -417,6 +395,8 @@ def _run_candidate_search(
         semantic_mode=semantic_mode,
         cross_project=cross_project,
         include_inactive=include_inactive,
+        relevance_floor=relevance_floor,
+        exclude_user_memory=exclude_user_memory,
     )
     try:
         rows, backend_warnings, all_failed = memory_search.run_search(namespace)
@@ -449,6 +429,8 @@ def search_candidates(
     semantic_mode: str = memory_search.DEFAULT_SEMANTIC_MODE,
     cross_project: bool = False,
     include_inactive: bool = False,
+    relevance_floor: bool = False,
+    exclude_user_memory: bool = False,
 ) -> tuple[list[Candidate], list[dict[str, str]], dict[str, Any]]:
     scope_floor = (
         memory_search.DEFAULT_CANDIDATE_POOL_SCOPE_MIN
@@ -474,6 +456,8 @@ def search_candidates(
         semantic_mode=semantic_mode,
         cross_project=cross_project,
         include_inactive=include_inactive,
+        relevance_floor=relevance_floor,
+        exclude_user_memory=exclude_user_memory,
     )
 
     for raw_warning in backend_warnings:
@@ -504,6 +488,8 @@ def search_candidates(
         "shadow_result_memory_ids": list(getattr(namespace, "_shadow_result_memory_ids", [])),
         "backend_status": dict(getattr(namespace, "_backend_status", {})),
         "degraded": bool(getattr(namespace, "_degraded", bool(backend_warnings))),
+        "relevance_floor_dropped": int(getattr(namespace, "_relevance_floor_dropped", 0) or 0),
+        "user_memory_excluded": int(getattr(namespace, "_user_memory_excluded", 0) or 0),
     }
 
 
@@ -993,28 +979,14 @@ def _metadata_rejection(
         return "STATUS_NOT_ACTIVE"
     agent_scope = str(metadata["agent_scope"])
     allowed_scopes = {"shared"}
-    if actor in {"codex", "claude"}:
+    if actor in agent_hosts.AGENT_HOST_SET:
         allowed_scopes.add(actor)
     if agent_scope not in allowed_scopes:
         return "AGENT_SCOPE_MISMATCH"
-    if actor == AILU_ACTOR:
-        if _normalized_values(str(metadata["app_id"])) != {_normalized_identifier(app_id)}:
-            return "APP_ID_MISMATCH"
-    elif app_id and not _field_matches(app_id, str(metadata["app_id"])):
+    if app_id and not _field_matches(app_id, str(metadata["app_id"])):
         return "APP_ID_MISMATCH"
     scope_status = _scope_status(str(metadata["project_id"]), project_id)
-    if actor == AILU_ACTOR:
-        # Ailu reads are always exact single-project reads. ``global`` is not a
-        # synonym for shared/unscoped data and is confined to user memory.
-        actual_projects = _normalized_values(str(metadata["project_id"]))
-        normalized_project = _normalized_identifier(project_id)
-        if actual_projects != {normalized_project}:
-            return "PROJECT_SCOPE_MISMATCH"
-        if normalized_project == "global" and relative_path:
-            parts = Path(relative_path).parts
-            if not parts or parts[0] != "用户记忆":
-                return "GLOBAL_SCOPE_TARGET_INVALID"
-    elif scope_status == "cross_project_reference" and not cross_project:
+    if scope_status == "cross_project_reference" and not cross_project:
         return "PROJECT_SCOPE_MISMATCH"
     if str(metadata["memory_type"]) in SUPPORTING_MEMORY_TYPES:
         return "SUPPORTING_DOCUMENT_EXCLUDED"
@@ -1211,13 +1183,7 @@ def retrieve(
         raise RetrievalProtocolError("OUTLINE_OPTIONS_INVALID")
     if actor not in ACTORS:
         raise RetrievalProtocolError("ACTOR_UNSUPPORTED")
-    if actor == AILU_ACTOR:
-        app_id, project_id = validate_ailu_scope_request(app_id, project_id)
-        current_project = project_id
-        cross_project = False
-        include_inactive = False
-    else:
-        current_project = normalized_query(current_project or project_id)
+    current_project = normalized_query(current_project or project_id)
     if semantic_mode not in {"auto", "off", "required"}:
         raise RetrievalProtocolError("SEMANTIC_MODE_INVALID")
     if not 1 <= max_results <= MAX_RESULTS_HARD_LIMIT:
@@ -1254,6 +1220,11 @@ def retrieve(
                 semantic_mode=semantic_mode,
                 cross_project=cross_project,
                 include_inactive=include_inactive,
+                # Agent-facing query results drop far-below-best matches; the
+                # synthetic benchmark keeps the full candidate list.
+                relevance_floor=view == "query" and not synthetic_benchmark,
+                # 用户记忆/ is read by path, not surfaced in query results.
+                exclude_user_memory=view == "query" and not synthetic_benchmark,
             )
         except RetrievalProtocolError:
             if view == "query" and not synthetic_benchmark:
@@ -1728,84 +1699,11 @@ def retrieve(
     return response
 
 
-def _read_json_request() -> dict[str, Any]:
-    payload = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
-    if len(payload) > MAX_REQUEST_BYTES:
-        raise RetrievalProtocolError("REQUEST_TOO_LARGE")
-    try:
-        decoded = payload.decode("utf-8", errors="strict")
-        request = json.loads(decoded)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RetrievalProtocolError("REQUEST_INVALID") from exc
-    if not isinstance(request, dict) or request.get("schema_version") != WIRE_SCHEMA_VERSION:
-        raise RetrievalProtocolError("REQUEST_INVALID")
-    allowed = {
-        "schema_version",
-        "view",
-        "query",
-        "file",
-        "section_id",
-        "expected_sha256",
-        "offset_chars",
-        "outline_offset",
-        "app_id",
-        "project_id",
-        "current_project",
-        "cross_project",
-        "include_inactive",
-        "semantic_mode",
-        "as_of",
-        "max_results",
-        "max_file_bytes",
-        "max_total_bytes",
-        "max_excerpt_bytes",
-    }
-    if set(request) - allowed:
-        raise RetrievalProtocolError("REQUEST_INVALID")
-    view = request.get("view", "query")
-    if view not in {"query", "outline", "section"}:
-        raise RetrievalProtocolError("VIEW_INVALID")
-    query = request.get("query", "")
-    if not isinstance(query, str):
-        raise RetrievalProtocolError("REQUEST_INVALID")
-    if view == "query" and (
-        not query.strip()
-        or len(query) > MAX_QUERY_CHARS
-        or "\x00" in query
-        or any(ord(character) < 32 and character not in "\t\n\r" for character in query)
-    ):
-        raise RetrievalProtocolError("QUERY_REQUIRED")
-    if view != "query" and query:
-        raise RetrievalProtocolError("REQUEST_INVALID")
-    for key in (
-        "app_id", "project_id", "current_project", "semantic_mode",
-        "file", "section_id", "expected_sha256", "as_of",
-    ):
-        value = request.get(key, "")
-        maximum = 4096 if key == "file" else 160
-        if not isinstance(value, str) or len(value) > maximum or "\x00" in value:
-            raise RetrievalProtocolError("REQUEST_INVALID")
-    for key in (
-        "max_results",
-        "max_file_bytes",
-        "max_total_bytes",
-        "max_excerpt_bytes",
-        "offset_chars",
-        "outline_offset",
-    ):
-        if key in request and (not isinstance(request[key], int) or isinstance(request[key], bool)):
-            raise RetrievalProtocolError("REQUEST_INVALID")
-    for key in ("cross_project", "include_inactive"):
-        if key in request and not isinstance(request[key], bool):
-            raise RetrievalProtocolError("REQUEST_INVALID")
-    return request
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Read bounded excerpts from current canonical Agent Memory Markdown."
     )
-    parser.add_argument("query", nargs="?", help="Non-Ailu query; Ailu queries must use stdin JSON.")
+    parser.add_argument("query", nargs="?", help="Query text.")
     parser.add_argument("--query", dest="query_option", help="Legacy alternative to the positional query.")
     parser.add_argument("--view", choices=("query", "outline", "section"), default="query")
     parser.add_argument("--file", dest="file_path", default="")
@@ -1847,50 +1745,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json", action="store_true", help="Accepted for consistency; output is always JSON.")
     args = parser.parse_args()
     args.query = args.query_option or args.query or ""
-    if args.actor == AILU_ACTOR:
-        if (
-            args.query
-            or args.app_id
-            or args.project_id
-            or args.current_project
-            or args.cross_project
-            or args.include_inactive
-            or args.semantic_mode is not None
-            or args.no_zvec
-            or args.as_of
-            or args.view != "query"
-            or args.file_path
-            or args.section_id
-            or args.expected_sha256
-            or args.offset_chars
-            or args.outline_offset
-            or args.observe
-        ):
-            raise RetrievalProtocolError("QUERY_STDIN_REQUIRED")
-        request = _read_json_request()
-        if (
-            "current_project" in request
-            or bool(request.get("cross_project", False))
-            or bool(request.get("include_inactive", False))
-        ):
-            raise RetrievalProtocolError("AILU_SCOPE_OPTIONS_FORBIDDEN")
-        args.view = str(request.get("view", "query"))
-        args.query = str(request.get("query", ""))
-        args.file_path = str(request.get("file", ""))
-        args.section_id = str(request.get("section_id", ""))
-        args.expected_sha256 = str(request.get("expected_sha256", ""))
-        args.offset_chars = int(request.get("offset_chars", 0))
-        args.outline_offset = int(request.get("outline_offset", 0))
-        args.app_id = str(request.get("app_id", ""))
-        args.project_id = str(request.get("project_id", ""))
-        args.current_project = str(request.get("current_project", ""))
-        args.cross_project = bool(request.get("cross_project", False))
-        args.include_inactive = bool(request.get("include_inactive", False))
-        args.semantic_mode = str(request.get("semantic_mode", memory_search.DEFAULT_SEMANTIC_MODE))
-        args.as_of = str(request.get("as_of", ""))
-        for key in ("max_results", "max_file_bytes", "max_total_bytes", "max_excerpt_bytes"):
-            if key in request:
-                setattr(args, key, int(request[key]))
     if args.semantic_mode is None:
         args.semantic_mode = memory_search.DEFAULT_SEMANTIC_MODE
     if args.no_zvec:

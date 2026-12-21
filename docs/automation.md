@@ -35,11 +35,57 @@ The weekly scheduler uses this canonical route:
 
 Closeout records `weekly_launchagent_owned` and does not call audit autorun. The weekly job runs content audit first and then Doctor, writes `latest-audit.json` and `latest-doctor.json`, and notifies immediately on failure. A scheduler failure makes Doctor and installation acceptance fail, but it does not disable ordinary Search or Retrieve.
 
+The default `--min-interval-days 7` deduplicates within local calendar periods
+starting Sunday at 10:30, using the same constants as the managed scheduler.
+It does not wait 168 hours after the previous audit finishes: a late finish or
+an authorized midweek recovery cannot suppress the next Sunday run. Other
+explicit interval values retain elapsed-day semantics. No extra scheduler,
+daily retry, or `--force` is added.
+
+Autorun publishes the content report and append-only content completion record
+before starting Doctor. These records carry a `run_id` and
+`phase=content_complete`; they are not scheduler-success evidence yet. The final
+record uses `phase=complete` and separates content `ok` from `autorun_ok` and
+`doctor_ok`. An interruption leaves the incomplete evidence visible. A recent
+failed or interrupted run is not retried automatically, and `skipped_recent`
+preserves its non-zero outcome instead of clearing the last failure.
+
+Only the embedded assessment of the exact running LaunchAgent may label its
+own exit-code check pending: the canonical loaded PID must equal autorun's
+actual parent, the content report must match this run, and configuration,
+arguments, scheduler inventory, transaction state and content freshness must
+all pass. The raw Doctor result and previous exit code are preserved. This
+pending result is neither a completed success nor an installation/cutover
+waiver; it alone does not send a false failure notification. Independent
+Doctor, installer and publish-ready checks still require a finished job, exit
+0 and a complete successful report. All other Doctor failures remain fatal.
+
 If another tool auto-commits the vault before closeout runs, closeout compares the last successful `git_observed_through` value with current `HEAD` and processes those committed file changes as well. This lets Obsidian Git keep its backup schedule without stealing the memory pipeline's indexing baseline.
 
 ## Stop Hook Modes
 
 Stop is turn-scoped in both Claude Code and Codex, so the hook must stay quiet and idempotent.
+
+After write protection and the existing adopted-stale verification gate pass,
+Stop may emit one **non-blocking** usage notice for the current task's pending
+candidate batch. It never asks the host to continue just to classify ordinary
+candidates, sends no desktop notification, and never fills `reference_only`,
+`rejected`, adoption or verification labels. Missing/unknown use remains visible
+in `observe pending --limit 100 --offset 0 --json` (read all `page.has_more`
+pages). Agents should declare actual adoption during work, not wait for Stop.
+Host delivery of stderr on a successful Stop is best-effort and is not promised
+to reach the Agent.
+
+Private owner-only receipts under `<config-root>/hooks/` deduplicate concurrent
+Stop/SessionEnd delivery attempts by actor, opaque task hash and pending batch
+fingerprint. They contain no body or raw session and are not evidence of use.
+A crash after claiming may lose a notice; a later candidate batch can be
+reminded again. Reminder read/receipt errors never block normal completion or
+clear the independent ledger/verification checks. Doctor treats ordinary usage
+gaps as warnings while preserving their counters. Existing Shadow acceptance
+gates and historical proofs are unchanged; a warning does not prove full
+seven-day acceptance. Updating these source templates does not migrate a live
+Vault's policy: that requires its authorized Write Gateway workflow.
 
 Reminder mode:
 
@@ -58,6 +104,7 @@ Automatic closeout mode is a retry/exit safety net after a Write Gateway v2 appl
 - Pass `--actor codex` or `--actor claude` so logs and commits remain attributable.
 - Claude Stop may return `decision: block` when closeout fails. Codex Stop can request continuation by exiting with code `2` and writing a non-empty continuation prompt to stderr.
 - Claude SessionEnd can be a short non-blocking fallback. Codex currently has no direct SessionEnd equivalent.
+- Antigravity Stop prints one JSON object: `{"decision": "continue", "reason": ...}` re-enters the loop, `{}` allows the stop. See [Antigravity](#antigravity) for when it may block.
 - Set the outer hook timeout slightly above the closeout timeout. For a 300-second closeout, use at least 320 seconds outside.
 - Keep one global closeout lock and one Git baseline across both hosts.
 
@@ -113,6 +160,41 @@ Automatic closeout example:
   --auto-closeout \
   --timeout 300
 ```
+
+## Antigravity
+
+Antigravity is the third interactive host (`--actor antigravity`).
+
+- **Session identity.** Antigravity exports the conversation id to every
+  `run_command` child as `ANTIGRAVITY_CONVERSATION_ID` and sends the same value
+  to lifecycle hooks as `conversationId`, so `write`, `closeout`, and Stop share
+  one ownership key without a SessionStart bridge.
+- **Managed plugin.** `install-host-hooks --host antigravity` writes
+  `~/.gemini/config/plugins/agent-memory/plugin.json` and `hooks.json` with one
+  named hook, `agent-memory-closeout`, whose flat `Stop` handler is
+  `python -I -S memoryctl --actor antigravity stop-hook --protocol antigravity --event stop-hook --auto-closeout --timeout 300`
+  (outer timeout 320). Unrelated named hooks in that file are kept; a stale
+  Agent Memory Stop route under another name is removed. The installer refuses
+  a foreign plugin that already uses the `agent-memory` name, and refuses to
+  install when Antigravity's `config.json` disables the plugin.
+- **Attestation.** Ready checks classify `~/.gemini/config/hooks.json` and every
+  plugin under `~/.gemini/config/plugins`: exactly one canonical route, owned
+  by the managed plugin, and no disabled, grouped, legacy, or duplicate copy.
+  Plugins registered from other folders through `plugins.json` and per-project
+  `.agents/hooks.json` files are outside this bounded scan.
+- **When Stop blocks.** Only a normally finished turn
+  (`terminationReason = NO_TOOL_CALL`) of a session that still holds its own
+  memory claims can get `decision: continue`. A turn a Stop hook already
+  continued (`continuationActive`), a cancelled, failed, or limit-terminated
+  turn, and any session that never wrote memory (scheduled sidecars included)
+  only notify. Every path prints valid JSON, including unexpected errors.
+- `--require-host-hooks` attests Codex and Claude, plus Antigravity wherever
+  `~/.gemini/config` exists; `--require-host-hook antigravity` selects it
+  explicitly.
+
+Codex hook attestation is semantic as well: readiness depends on exactly one
+canonical Codex Stop route plus `features.hooks = true`, so an unrelated user
+Hook such as a prompt hint in the same `hooks.json` no longer invalidates it.
 
 ## Claude Settings Managers
 
@@ -170,6 +252,15 @@ kickstarts it after publication. Installation succeeds only after run count
 increases, exit code is 0, the successful audit report is fresh, and the final
 strict Doctor passes.
 
+Installation verification is bound to the exact deferred fixed-state/child
+journal bytes, current ready Runtime identity, canonical plist and live
+LaunchAgent parent PID. This one transaction may run a fresh audit even when
+an older content-success/Doctor-failure report is inside the weekly window;
+the scheduler still has no `--force`. Only the embedded check may mark that
+same transaction completion-pending. Finalize requires a new, completed,
+transaction-bound actual audit report before committing terminal state;
+standalone Doctor remains strict and other health failures still block.
+
 The staged apply and post-publication finalize share the same durable journal
 and original backup. Final route classification, singleton discovery, loaded
 argument verification, and the real kickstart all remain inside that one
@@ -193,6 +284,18 @@ An upgrade plan reports the state and audit-ledger schemas separately. Supply
 unused `--state-backup` and `--audit-backup` paths when those databases exist;
 ordinary search, retrieve, observe, and audit commands never create or alter
 schema and instead return a migration-required reason code.
+
+For a private historical-use review, an upgrade plan can additionally take
+`--include-observability-details --observability-since <timezone-aware-ISO>`.
+Use the exact Shadow epoch start, not an aging seven-day cutoff. Optional
+`--observability-details-limit` (1–100) and `--observability-details-offset`
+return explicit totals and `has_more`; read every page before adjudicating.
+This plan-only diagnostic uses the canonical report reducer on read-only
+state and emits only opaque identities, exact content hashes, controlled
+enums, counters and timestamps, never query text or Markdown. Installed
+`observe report --include-disposition-details` provides the same projection
+behind the normal Runtime gate. Historical adoption labels require actual
+human declarations; a maintenance request does not invent their values.
 
 ```bash
 python3 scripts/install-posix.py --plan \

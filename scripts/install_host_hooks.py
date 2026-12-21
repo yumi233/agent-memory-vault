@@ -21,11 +21,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import config_path, parse_toml_fallback
 from agent_memory_host_automation import (
+    ANTIGRAVITY_HOOK_NAME,
+    ANTIGRAVITY_PLUGIN_NAME,
     HookSpec,
+    _antigravity_plugin_enabled_flags,
+    antigravity_hook_documents,
+    antigravity_plugin_dir,
+    antigravity_stop_hook_spec,
     any_agent_memory_hook_route,
     canonical_hook_command,
+    classify_antigravity_hooks,
     claude_hook_specs,
     classify_hook_event,
 )
@@ -217,7 +225,9 @@ def command(python: Path, script: str, *args: str) -> str:
     target = RUNTIME_ROOT / "scripts" / "memoryctl"
     if target.is_symlink() or not target.is_file():
         raise ValueError("HOST_HOOK_RUNTIME_FILE_MISSING")
-    actor = "claude" if "--actor" in args and args[args.index("--actor") + 1] == "claude" else "codex"
+    actor = args[args.index("--actor") + 1] if "--actor" in args else "codex"
+    if actor not in agent_hosts.AGENT_HOST_SET:
+        raise ValueError("HOST_HOOK_ACTOR_INVALID")
     forwarded = list(args)
     if "--actor" in forwarded:
         index = forwarded.index("--actor")
@@ -332,6 +342,98 @@ def codex_payload(path: Path, python: Path, auto_closeout: bool = True) -> tuple
     if not health["healthy"]:
         raise ValueError("CODEX_HOOK_CANONICALIZATION_FAILED")
     return (json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8") + b"\n", [f"codex_stop_{operation}"])
+
+
+ANTIGRAVITY_PLUGIN_MANIFEST = {
+    "name": ANTIGRAVITY_PLUGIN_NAME,
+    "displayName": "Agent Memory",
+    "description": (
+        "Agent Memory Vault lifecycle closeout for Antigravity. Managed by "
+        "memoryctl install-host-hooks; edit through the installer only."
+    ),
+}
+
+
+def antigravity_manifest_payload(path: Path) -> tuple[bytes, list[str]]:
+    """Keep an existing managed manifest; refuse a foreign plugin of that name."""
+
+    existing = load_json(path)
+    if existing:
+        if str(existing.get("name", ANTIGRAVITY_PLUGIN_NAME)) != ANTIGRAVITY_PLUGIN_NAME:
+            raise ValueError("ANTIGRAVITY_PLUGIN_CONFLICT")
+        return regular_file_bytes(path), ["antigravity_plugin_manifest_kept"]
+    return json_bytes(dict(ANTIGRAVITY_PLUGIN_MANIFEST)), ["antigravity_plugin_manifest_added"]
+
+
+def antigravity_hooks_payload(path: Path, python: Path) -> tuple[bytes, list[str]]:
+    """Place exactly one managed Stop route in the plugin's hooks.json.
+
+    Unrelated named hooks in the same document are preserved; a stale
+    Agent Memory Stop route under another name is removed so closeout cannot
+    run twice.
+    """
+
+    original = regular_file_bytes(path)
+    payload = load_json(path)
+    operations: list[str] = []
+    for name, spec in payload.items():
+        if name == ANTIGRAVITY_HOOK_NAME or not isinstance(spec, dict):
+            continue
+        handlers = spec.get("Stop")
+        if not isinstance(handlers, list):
+            continue
+        kept = [
+            handler
+            for handler in handlers
+            if not (
+                isinstance(handler, dict)
+                and _managed_event_route(
+                    handler.get("command", ""),
+                    script_name="agent_memory_stop_hook.py",
+                )
+            )
+        ]
+        if len(kept) != len(handlers):
+            spec["Stop"] = kept
+            operations.append("antigravity_duplicate_stop_removed")
+    spec = antigravity_stop_hook_spec()
+    entry = {
+        "type": "command",
+        "command": canonical_hook_command(python, RUNTIME_ROOT, spec),
+        "timeout": int(spec.timeout),
+    }
+    previous = payload.get(ANTIGRAVITY_HOOK_NAME)
+    payload[ANTIGRAVITY_HOOK_NAME] = {"Stop": [entry]}
+    operations.append("antigravity_stop_added" if previous is None else "antigravity_stop_updated")
+    return json_bytes(payload, original=original), operations
+
+
+def antigravity_planned_health(hooks_content: bytes, python: Path) -> dict[str, Any]:
+    """Classify every global hook document as it will be after the update."""
+
+    flags = _antigravity_plugin_enabled_flags()
+    enabled = flags.get(ANTIGRAVITY_PLUGIN_NAME, True)
+    documents = [
+        item for item in antigravity_hook_documents() if not item.get("managed")
+    ]
+    documents.append({
+        "label": f"plugin:{ANTIGRAVITY_PLUGIN_NAME}",
+        "path": str(antigravity_plugin_dir() / "hooks.json"),
+        "managed": True,
+        "enabled": enabled,
+        "problem": "" if enabled else "plugin_disabled",
+        "payload": json.loads(hooks_content.decode("utf-8")),
+    })
+    health = classify_antigravity_hooks(
+        documents,
+        runtime_python=python,
+        runtime_root=RUNTIME_ROOT,
+    )
+    if not enabled:
+        raise ValueError("ANTIGRAVITY_PLUGIN_DISABLED")
+    if not health["healthy"]:
+        raise ValueError("ANTIGRAVITY_HOOK_CANONICALIZATION_FAILED")
+    return health
 
 
 def merge_hook_sources(
@@ -1194,7 +1296,7 @@ def apply_host_hook_transaction(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Migrate POSIX Agent Memory host hooks")
-    parser.add_argument("--host", action="append", choices=("codex", "claude"), required=True)
+    parser.add_argument("--host", action="append", choices=agent_hosts.AGENT_HOSTS, required=True)
     parser.add_argument("--codex-hooks", default=str(Path.home() / ".codex" / "hooks.json"))
     parser.add_argument("--codex-config", default=str(Path.home() / ".codex" / "config.toml"))
     parser.add_argument("--claude-settings", default="")
@@ -1260,6 +1362,17 @@ def main() -> int:
                 ["claude_managed_fragment_reconciled"],
             ))
             cc_switch_plan = plan_cc_switch_updates(cc_state, expected_hooks, python)
+        if "antigravity" in args.host:
+            plugin_dir = antigravity_plugin_dir()
+            if plugin_dir.is_symlink() or (plugin_dir.exists() and not plugin_dir.is_dir()):
+                raise ValueError("ANTIGRAVITY_PLUGIN_DIR_UNSAFE")
+            manifest = plugin_dir / "plugin.json"
+            content, operations = antigravity_manifest_payload(manifest)
+            planned.append((manifest, content, operations))
+            hooks = plugin_dir / "hooks.json"
+            content, operations = antigravity_hooks_payload(hooks, python)
+            antigravity_planned_health(content, python)
+            planned.append((hooks, content, operations))
         changes = []
         file_updates: list[HostFileUpdate] = []
         for path, content, operations in planned:

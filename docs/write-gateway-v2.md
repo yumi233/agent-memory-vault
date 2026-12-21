@@ -66,7 +66,7 @@ The core writer is actor-neutral. Product-specific policy belongs in a client re
 - whether an independent confirmation is required;
 - minimum writer protocol version.
 
-The supported v2 automatic writers are exactly `codex`, `claude`, and `ailu`; unknown actor input is rejected. Historical terminal receipts keep the actor value that created them, while any active unsupported actor blocks migration generically. Rewriting signed or approval-bound history would invalidate the evidence.
+The supported v2 automatic writers are exactly `codex`, `claude`, and `antigravity`; unknown actor input is rejected. The list lives in `scripts/agent_memory_hosts.py`; an upgrade rewrites only the exact former list `["codex", "claude", "ailu"]` in the manifest and `[write_gateway]`. The retired Ailu application client has no identity, retrieve, or write route any more; its completed historical receipts remain as they were written. Historical terminal receipts keep the actor value that created them, while any active unsupported actor blocks migration generically. Rewriting signed or approval-bound history would invalidate the evidence.
 
 ## Temporal, risk, and status gates
 
@@ -89,7 +89,7 @@ affirmative canonical-path downgrade is already reference-only in both modes.
 Codex and Claude may request the controlled
 `operation=status_transition` path from `active` to
 `pending_verification`, `outdated`, or `archived`. Reactivation requires a new
-verification date and evidence. Ailu cannot transition status. The transition
+verification date and evidence. The transition
 may change only the permitted temporal/status frontmatter; it cannot smuggle a
 body rewrite. `pending_verification` remains discoverable but never authorizes
 an action, while `outdated` and `archived` require `--include-inactive`.
@@ -116,26 +116,10 @@ v2 guarantees one intent per Markdown file. SQLite lease acquisition, a file rep
 
 A future batch protocol may add a durable transaction journal, acquire all target leases in sorted order, stage all proposals, preserve displaced originals, and recover to a declared state after a crash. Until that protocol exists, the product must not claim that an arbitrary multi-file edit is physically atomic to external editors.
 
-## Ailu client contract
-
-Ailu is a client of Agent Memory Vault, not a renamed memory product. Its canonical v2 identity is:
-
-```text
-display name: Ailu
-actor/app id: ailu
-plugin/package id: ailu
-Vault namespace: .ailu
-home namespace: ~/.ailu
-environment: AILU_HOME
-memory project: the actual project, or global
-```
-
-All Ailu requests must use these canonical values. The Runtime does not accept aliases or
-perform application-identity rewrites. Historical Agent Memory receipts remain immutable,
-while all new Ailu Markdown uses `app_id: ailu`.
+## Recovery queries
 
 Runtime release `2.1.0` exposes `write status` and `write list` as session-scoped recovery
-queries. They use the same Ailu session identity as prepare/apply, do not create or update
+queries. They use the same host session identity as prepare/apply, do not create or update
 SQLite files, claims, telemetry, or Markdown, and return only intents owned by that actor and
 session. A terminal apply or cancel replay returns the original verified receipt; it never
 manufactures a replacement outcome. On Windows the write gateway is read-only:
@@ -149,8 +133,8 @@ return `WINDOWS_READ_ONLY` before request or state access.
 `migrate committed-recovery-plan --json` is a read-only diagnostic for a narrow
 crash boundary: Codex/Claude approved and validated exact bytes, Git contains
 only that content version, but closeout did not publish the terminal receipt.
-Live leases, changed files/history, missing approval, newer fences, and Ailu
-writes are not eligible. Generated INDEX completion observations are recovered
+Live leases, changed files/history, missing approval, and newer fences are not
+eligible. Generated INDEX completion observations are recovered
 separately from the original consumed generation transaction and Git proof.
 
 Save the exact plan in a private reviewed JSON document. Add an `approval`
@@ -195,11 +179,11 @@ an ambiguous partial install and remains fail-closed.
 Production cutover is allowed only after all of these are true:
 
 1. All host writers and Obsidian instances are stopped.
-2. State DB, Runtime config, hooks, Vault Git head, Ailu settings, namespaces, and dirty source changes have verified backups.
+2. State DB, Runtime config, hooks, Vault Git head, and dirty source changes have verified backups.
 3. Ambiguous active claims or intents have been resolved; a migrator never chooses a winner silently.
-4. Runtime v2 installs and verifies before Ailu v2 is enabled.
+4. Runtime v2 installs and verifies before any host writer is re-enabled.
 5. Derived SQLite/FTS and vector indexes are rebuilt from migrated Markdown.
-6. Codex, Claude, and Ailu concurrency tests show one winner for the same target and no lost bytes.
-7. Each Vault passes an independent Ailu data-integrity check before the next Vault is enabled.
+6. Concurrency tests across the host writers show one winner for the same target and no lost bytes.
+7. Each Vault passes an independent data-integrity check before the next Vault is enabled.
 
 Rollback is version-aware. Before the first v2 write, the complete snapshot can restore the old runtime and plugin. After a v2 write, an old writable runtime must not be re-enabled directly; recovery must stay read-only or use a forward/explicit reverse migrator so new data is not lost.

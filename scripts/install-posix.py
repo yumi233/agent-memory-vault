@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+import agent_memory_hosts as agent_hosts
 import agent_memory_migrate as state_migrator
 from agent_memory_lock import private_lock
 from agent_memory_state import ensure_private_directory
@@ -70,6 +72,7 @@ BACKUP_TARGET_PROJECTION_KEYS = (
     "launchagent_backup_dir",
 )
 RECOVERY_SUPERSEDE_POLICY = "state-apply-receipt-tail-leak-v1"
+LAUNCHAGENT_ROLLED_BACK_SUPERSEDE_POLICY = "launchagent-rolled-back-resume-receipt-v1"
 LAUNCHAGENT_TRANSACTION_STAGES = frozenset({
     "audit-launchagent-deferred",
     "audit-launchagent-kickstart",
@@ -430,79 +433,92 @@ def _active_install_tail(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 raise PosixInstallError("INSTALL_JOURNAL_INVALID", "orchestration")
             if supersede_basis == "recovery_required":
                 recovery = segment[-2]
-                try:
-                    stage_history = _recovery_supersede_stage_history(segment[:-1])
-                except PosixInstallError as exc:
-                    raise PosixInstallError(
-                        "INSTALL_JOURNAL_INVALID",
-                        "orchestration",
-                    ) from exc
-                started_stages = stage_history["started_stages"]
-                completed_stages = stage_history["completed_stages"]
-                projected_targets = [
-                    {
-                        "key": key,
-                        "path": str(absolute(str(projection.get(key, "")).strip())),
-                        "absent": True,
-                    }
-                    for key in BACKUP_TARGET_PROJECTION_KEYS
-                    if str(projection.get(key, "")).strip() not in {"", "."}
-                ]
-                runtime_started = "runtime-install" in started_stages
-                runtime_attestation = evidence.get("runtime_attestation")
-                launchagent_attestation = evidence.get("launchagent_attestation")
-                runtime_attestation_valid = (
-                    isinstance(runtime_attestation, dict)
-                    and (
-                        (
-                            runtime_started
-                            and runtime_attestation.get("healthy") is True
-                            and runtime_attestation.get("bundle_sha256")
-                            == projection.get("runtime_bundle_sha256")
-                            and runtime_attestation.get("transition_phase")
-                            in {"state_migration_required", "preflight", "ready"}
+                if evidence.get("recovery_supersede_policy") == LAUNCHAGENT_ROLLED_BACK_SUPERSEDE_POLICY:
+                    if (
+                        not recovery_supersede_shape
+                        or recovery.get("reason_code") != "INSTALL_BACKUP_RECEIPT_INVALID"
+                        or recovery.get("stage") != "audit-launchagent-deferred"
+                        or evidence.get("recovery_reason_code") != "INSTALL_BACKUP_RECEIPT_INVALID"
+                        or evidence.get("recovery_stage") != "audit-launchagent-deferred"
+                        or evidence.get("launchagent_status") != "terminal"
+                        or evidence.get("launchagent_child_status") != "rolled_back"
+                        or evidence.get("launchagent_no_recovery_required") is not True
+                    ):
+                        raise PosixInstallError("INSTALL_JOURNAL_INVALID", "orchestration")
+                else:
+                    try:
+                        stage_history = _recovery_supersede_stage_history(segment[:-1])
+                    except PosixInstallError as exc:
+                        raise PosixInstallError(
+                            "INSTALL_JOURNAL_INVALID",
+                            "orchestration",
+                        ) from exc
+                    started_stages = stage_history["started_stages"]
+                    completed_stages = stage_history["completed_stages"]
+                    projected_targets = [
+                        {
+                            "key": key,
+                            "path": str(absolute(str(projection.get(key, "")).strip())),
+                            "absent": True,
+                        }
+                        for key in BACKUP_TARGET_PROJECTION_KEYS
+                        if str(projection.get(key, "")).strip() not in {"", "."}
+                    ]
+                    runtime_started = "runtime-install" in started_stages
+                    runtime_attestation = evidence.get("runtime_attestation")
+                    launchagent_attestation = evidence.get("launchagent_attestation")
+                    runtime_attestation_valid = (
+                        isinstance(runtime_attestation, dict)
+                        and (
+                            (
+                                runtime_started
+                                and runtime_attestation.get("healthy") is True
+                                and runtime_attestation.get("bundle_sha256")
+                                == projection.get("runtime_bundle_sha256")
+                                and runtime_attestation.get("transition_phase")
+                                in {"state_migration_required", "preflight", "ready"}
+                            )
+                            or (not runtime_started and runtime_attestation == {})
                         )
-                        or (not runtime_started and runtime_attestation == {})
                     )
-                )
-                launchagent_attestation_valid = (
-                    isinstance(launchagent_attestation, dict)
-                    and launchagent_attestation.get("healthy") is True
-                    and launchagent_attestation.get("status") in {"none", "terminal"}
-                    and launchagent_attestation.get("recovery_required_seen") is False
-                )
-                if (
-                    not recovery_supersede_shape
-                    or prepared.get("original_mode") != "upgrade"
-                    or recovery.get("reason_code") != "INSTALL_BACKUP_RECEIPT_INVALID"
-                    or recovery.get("stage") != "state-apply"
-                    or evidence.get("recovery_supersede_policy")
-                    != RECOVERY_SUPERSEDE_POLICY
-                    or evidence.get("recovery_reason_code")
-                    != recovery.get("reason_code")
-                    or evidence.get("recovery_stage") != recovery.get("stage")
-                    or evidence.get("original_mode") != "upgrade"
-                    or evidence.get("stage_lifecycle")
-                    != stage_history["stage_lifecycle"]
-                    or evidence.get("started_stages") != started_stages
-                    or evidence.get("completed_stages") != completed_stages
-                    or evidence.get("backup_receipt_stages_started")
-                    != stage_history["backup_receipt_stages_started"]
-                    or evidence.get("backup_receipt_stages_completed")
-                    != stage_history["backup_receipt_stages_completed"]
-                    or evidence.get("mutating_stages_started")
-                    != stage_history["mutating_stages_started"]
-                    or evidence.get("mutating_stages_completed")
-                    != stage_history["mutating_stages_completed"]
-                    or evidence.get("disallowed_stage_events")
-                    != stage_history["disallowed_stage_events"]
-                    or evidence.get("specified_backup_targets") != projected_targets
-                    or evidence.get("runtime_stage_started") is not runtime_started
-                    or not runtime_attestation_valid
-                    or evidence.get("launchagent_stage_started") is not False
-                    or not launchagent_attestation_valid
-                ):
-                    raise PosixInstallError("INSTALL_JOURNAL_INVALID", "orchestration")
+                    launchagent_attestation_valid = (
+                        isinstance(launchagent_attestation, dict)
+                        and launchagent_attestation.get("healthy") is True
+                        and launchagent_attestation.get("status") in {"none", "terminal"}
+                        and launchagent_attestation.get("recovery_required_seen") is False
+                    )
+                    if (
+                        not recovery_supersede_shape
+                        or prepared.get("original_mode") != "upgrade"
+                        or recovery.get("reason_code") != "INSTALL_BACKUP_RECEIPT_INVALID"
+                        or recovery.get("stage") != "state-apply"
+                        or evidence.get("recovery_supersede_policy")
+                        != RECOVERY_SUPERSEDE_POLICY
+                        or evidence.get("recovery_reason_code")
+                        != recovery.get("reason_code")
+                        or evidence.get("recovery_stage") != recovery.get("stage")
+                        or evidence.get("original_mode") != "upgrade"
+                        or evidence.get("stage_lifecycle")
+                        != stage_history["stage_lifecycle"]
+                        or evidence.get("started_stages") != started_stages
+                        or evidence.get("completed_stages") != completed_stages
+                        or evidence.get("backup_receipt_stages_started")
+                        != stage_history["backup_receipt_stages_started"]
+                        or evidence.get("backup_receipt_stages_completed")
+                        != stage_history["backup_receipt_stages_completed"]
+                        or evidence.get("mutating_stages_started")
+                        != stage_history["mutating_stages_started"]
+                        or evidence.get("mutating_stages_completed")
+                        != stage_history["mutating_stages_completed"]
+                        or evidence.get("disallowed_stage_events")
+                        != stage_history["disallowed_stage_events"]
+                        or evidence.get("specified_backup_targets") != projected_targets
+                        or evidence.get("runtime_stage_started") is not runtime_started
+                        or not runtime_attestation_valid
+                        or evidence.get("launchagent_stage_started") is not False
+                        or not launchagent_attestation_valid
+                    ):
+                        raise PosixInstallError("INSTALL_JOURNAL_INVALID", "orchestration")
             if offset + 1 < len(prepared_indexes):
                 replacement = events[prepared_indexes[offset + 1]]
                 if (
@@ -592,6 +608,54 @@ def install_orchestration_health(
     }
 
 
+def install_kickstart_binding(
+    config_root: Path,
+    *,
+    launchagent_journal: str,
+) -> dict[str, str] | None:
+    """Identify the open outer install that is kickstarting one deferred audit.
+
+    A launchd-started audit cannot inherit the installer's environment, so its
+    embedded Doctor would otherwise report its own installer as an open
+    transaction. Only an active tail whose last event starts
+    ``audit-launchagent-kickstart`` after a successful ``publish-ready``, and
+    whose own deferred LaunchAgent stage created exactly
+    ``launchagent_journal``, is returned. Read-only.
+    """
+
+    if not launchagent_journal:
+        return None
+    try:
+        tail = _active_install_tail(_read_install_journal(_install_journal_path(config_root)))
+    except PosixInstallError:
+        return None
+    if not tail:
+        return None
+    last = tail[-1]
+    if last.get("event") != "stage_started" or last.get("stage") != "audit-launchagent-kickstart":
+        return None
+    completed = {
+        str(item.get("stage", "")): item.get("result")
+        for item in tail
+        if item.get("event") == "stage_completed"
+    }
+    deferred = completed.get("audit-launchagent-deferred")
+    published = completed.get("publish-ready")
+    transaction_id = str(tail[0].get("transaction_id", ""))
+    input_sha256 = str(tail[0].get("input_sha256", ""))
+    if (
+        not isinstance(deferred, dict)
+        or deferred.get("ok") is not True
+        or deferred.get("transaction_journal") != launchagent_journal
+        or not isinstance(published, dict)
+        or published.get("ok") is not True
+        or re.fullmatch(r"[0-9a-f]{32}", transaction_id) is None
+        or re.fullmatch(r"[0-9a-f]{64}", input_sha256) is None
+    ):
+        return None
+    return {"transaction_id": transaction_id, "input_sha256": input_sha256}
+
+
 def _install_input_projection(args: argparse.Namespace, paths: dict[str, Path]) -> dict[str, Any]:
     try:
         manifest = runtime_installer.expected_manifest(paths["config_root"])
@@ -638,6 +702,18 @@ def _install_input_projection(args: argparse.Namespace, paths: dict[str, Path]) 
         "platform": sys.platform,
         "runtime_bundle_sha256": str(manifest.get("bundle_sha256", "")),
         "runtime_source_sha256": source_sha256,
+        **(
+            {
+                "relocate_home_prefix": option_text(args, "relocate_home_prefix"),
+                "relocate_backup_dir": (
+                    str(absolute(args.relocate_backup_dir))
+                    if option_text(args, "relocate_backup_dir")
+                    else ""
+                ),
+            }
+            if option_text(args, "relocate_home_prefix") or option_text(args, "relocate_backup_dir")
+            else {}
+        ),
     }
 
 
@@ -685,7 +761,13 @@ def _prove_interrupted_transaction_supersedable(
         for item in tail
         if item.get("event") == "stage_started"
     }
+    completed_stages = {
+        str(item.get("stage", ""))
+        for item in tail
+        if item.get("event") == "stage_completed"
+    }
     runtime_started = "runtime-install" in started_stages
+    runtime_completed = "runtime-install" in completed_stages
     launchagent_started = bool(
         started_stages
         & {
@@ -703,7 +785,7 @@ def _prove_interrupted_transaction_supersedable(
                 "orchestration-supersede",
             )
         if (
-            runtime_health.get("bundle_sha256") != old_bundle
+            (runtime_completed and runtime_health.get("bundle_sha256") != old_bundle)
             or runtime_health.get("transition_phase")
             not in {"state_migration_required", "preflight", "ready"}
         ):
@@ -784,6 +866,45 @@ def _prove_recovery_required_transaction_supersedable(
             "orchestration",
         )
     recovery = tail[-1]
+    if (
+        recovery.get("reason_code") == "INSTALL_BACKUP_RECEIPT_INVALID"
+        and recovery.get("stage") == "audit-launchagent-deferred"
+    ):
+        interrupted_indexes = [
+            idx for idx, item in enumerate(tail[:-1]) if item.get("event") == "interrupted"
+        ]
+        if not interrupted_indexes:
+            raise PosixInstallError("INSTALL_RECOVERY_REQUIRED", "orchestration")
+        last_interrupted = interrupted_indexes[-1]
+        post_events = tail[last_interrupted + 1 : -1]
+        read_only_plan_stages = {
+            "configured-paths",
+            "config-plan",
+            "state-plan",
+            "audit-plan",
+            "generated-index-plan",
+        }
+        if not post_events or post_events[0].get("event") != "resumed":
+            raise PosixInstallError("INSTALL_RECOVERY_REQUIRED", "orchestration")
+        for post in post_events[1:]:
+            if (
+                post.get("event") not in {"stage_started", "stage_completed"}
+                or str(post.get("stage", "")) not in read_only_plan_stages
+            ):
+                raise PosixInstallError("INSTALL_RECOVERY_REQUIRED", "orchestration")
+        base_evidence = _prove_interrupted_transaction_supersedable(
+            tail=tail[: last_interrupted + 1],
+            config_root=config_root,
+        )
+        if base_evidence.get("launchagent_child_status") != "rolled_back":
+            raise PosixInstallError("INSTALL_RECOVERY_REQUIRED", "orchestration")
+        return {
+            **base_evidence,
+            "supersede_basis_event": "recovery_required",
+            "recovery_supersede_policy": LAUNCHAGENT_ROLLED_BACK_SUPERSEDE_POLICY,
+            "recovery_reason_code": "INSTALL_BACKUP_RECEIPT_INVALID",
+            "recovery_stage": "audit-launchagent-deferred",
+        }
     if (
         recovery.get("reason_code") != "INSTALL_BACKUP_RECEIPT_INVALID"
         or recovery.get("stage") != "state-apply"
@@ -2070,6 +2191,24 @@ def source_config_plan(source_python: Path, environment: dict[str, str]) -> dict
     )
 
 
+def runtime_upgrade_transition(config_plan: dict[str, Any]) -> dict[str, Any]:
+    """Return the source config-plan's cutover probe, failing closed if absent.
+
+    An active cutover is bound to the installed Runtime manifest. Publishing a
+    new Runtime under it would make every production Hybrid v2 read fail
+    closed, so an upgrade must start from the rolled-back shadow baseline.
+    """
+
+    transition = config_plan.get("runtime_upgrade_transition")
+    if not isinstance(transition, dict) or transition.get("mutation") != "none":
+        return {
+            "status": "unavailable",
+            "active_cutover": None,
+            "reason_code": "RUNTIME_UPGRADE_TRANSITION_UNAVAILABLE",
+        }
+    return transition
+
+
 def source_state_plan(source_python: Path, environment: dict[str, str]) -> dict[str, Any]:
     payload = run_json(
         [str(source_python), str(SOURCE_SCRIPTS / "agent_memory_migrate.py"), "plan", "--json"],
@@ -2174,8 +2313,468 @@ def source_generated_index_plan(
     )
 
 
+def source_observability_plan(
+    source_python: Path,
+    environment: dict[str, str],
+    *,
+    since: str,
+    details_limit: int = 100,
+    details_offset: int = 0,
+) -> dict[str, Any]:
+    """Inspect canonical use-ledger gaps without installing or opening a writer.
+
+    Like the schema migrator, this is an explicitly selected source-plan
+    operation. Roots come only from the configuration validated by discovery;
+    ordinary observation commands still require the installed ready Runtime.
+    """
+
+    runner = (
+        "import contextlib,json,sqlite3,sys;"
+        "sys.path.append(sys.argv[1]);"
+        "import agent_memory_observability as o;"
+        "from agent_memory_state import secure_sqlite_connect;"
+        "connection=secure_sqlite_connect(o.STATE_DB,create=False,read_only=True,"
+        "side_effect_free=True,row_factory=sqlite3.Row);"
+        "\nwith contextlib.closing(connection) as conn:\n"
+        " details=o.build_disposition_details(conn,since=sys.argv[2],"
+        "details_limit=int(sys.argv[3]),details_offset=int(sys.argv[4]))\n"
+        "print(json.dumps({'ok':True,'stage':'observability-plan',"
+        "'mutation':'none','disposition_details':details},ensure_ascii=False))"
+    )
+    payload = run_json(
+        [
+            str(source_python), "-I", "-S", "-c", runner,
+            str(SOURCE_SCRIPTS), since, str(details_limit), str(details_offset),
+        ],
+        stage="observability-plan",
+        environment=environment,
+    )
+    if (
+        payload.get("stage") != "observability-plan"
+        or payload.get("mutation") != "none"
+        or not isinstance(payload.get("disposition_details"), dict)
+    ):
+        raise PosixInstallError("OBSERVABILITY_PLAN_INVALID", "observability-plan")
+    return payload
+
+
+def observability_plan_options(args: argparse.Namespace) -> dict[str, Any] | None:
+    enabled = getattr(args, "include_observability_details", False) is True
+    since = option_text(args, "observability_since")
+    limit = getattr(args, "observability_details_limit", 100)
+    offset = getattr(args, "observability_details_offset", 0)
+    # Older programmatic callers do not have these optional diagnostics.
+    limit = limit if type(limit) is int else 100
+    offset = offset if type(offset) is int else 0
+    if not enabled:
+        if since or limit != 100 or offset != 0:
+            raise PosixInstallError("OBSERVABILITY_DETAILS_FLAG_REQUIRED", "observability-plan")
+        return None
+    if not since or not 1 <= limit <= 100 or offset < 0:
+        raise PosixInstallError("OBSERVABILITY_PLAN_INPUT_INVALID", "observability-plan")
+    try:
+        parsed = dt.datetime.fromisoformat(since.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PosixInstallError("OBSERVABILITY_PLAN_INPUT_INVALID", "observability-plan") from exc
+    if parsed.tzinfo is None:
+        raise PosixInstallError("OBSERVABILITY_PLAN_INPUT_INVALID", "observability-plan")
+    return {"since": since, "details_limit": limit, "details_offset": offset}
+
+
+RELOCATABLE_STATE_PATH_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("memory_docs", "path"),
+    ("memory_files", "path"),
+    ("memory_open_loops", "path"),
+    ("memory_vector_chunks", "path"),
+    ("memory_vector_index_state", "path"),
+    ("memory_session_claims", "path"),
+    ("memory_file_observations", "path"),
+    ("memory_deletion_observations", "path"),
+    ("memory_committed_observations", "path"),
+    ("generated_index_closeout_transactions", "rollback_evidence_path"),
+)
+
+
+def parse_relocate_home_prefix(
+    args: argparse.Namespace,
+    paths: dict[str, Path],
+    *,
+    require_backup_dir: bool,
+) -> dict[str, Any] | None:
+    raw = option_text(args, "relocate_home_prefix")
+    backup_raw = option_text(args, "relocate_backup_dir")
+    if not raw:
+        if backup_raw:
+            raise PosixInstallError("RELOCATE_PREFIX_REQUIRED", "relocate-home-prefix")
+        return None
+    parts = raw.split(":")
+    if len(parts) != 2:
+        raise PosixInstallError("RELOCATE_PREFIX_INVALID", "relocate-home-prefix")
+    old_prefix = parts[0].strip().rstrip("/")
+    new_prefix = parts[1].strip().rstrip("/")
+    if (
+        not old_prefix.startswith("/")
+        or not new_prefix.startswith("/")
+        or old_prefix == new_prefix
+        or len(old_prefix) < 2
+        or len(new_prefix) < 2
+    ):
+        raise PosixInstallError("RELOCATE_PREFIX_INVALID", "relocate-home-prefix")
+    new_root = Path(new_prefix)
+    if new_root.is_symlink() or not new_root.is_dir():
+        raise PosixInstallError("RELOCATE_TARGET_UNSAFE", "relocate-home-prefix")
+    if not str(paths["config_root"]).startswith(new_prefix + "/"):
+        raise PosixInstallError("RELOCATE_CONFIG_ROOT_MISMATCH", "relocate-home-prefix")
+    backup_dir: Path | None = None
+    if backup_raw:
+        backup_dir = absolute(backup_raw)
+        try:
+            backup_dir.relative_to(paths["config_root"] / "backups")
+        except ValueError as exc:
+            raise PosixInstallError("RELOCATE_BACKUP_OUTSIDE_PRIVATE_BACKUPS", "relocate-home-prefix") from exc
+    elif require_backup_dir:
+        raise PosixInstallError("RELOCATE_BACKUP_DIR_REQUIRED", "relocate-home-prefix")
+    mem_raw = option_text(args, "memory_root")
+    git_raw = option_text(args, "git_root") or mem_raw
+    return {
+        "old_prefix": old_prefix,
+        "new_prefix": new_prefix,
+        "backup_dir": backup_dir,
+        "memory_root": absolute(mem_raw) if mem_raw else None,
+        "git_root": absolute(git_raw) if git_raw else None,
+        "pattern": re.compile(re.escape(old_prefix) + r"(?=/|$)"),
+    }
+
+
+def _relocate_obj(value: Any, sub_fn: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return sub_fn(value)
+    if isinstance(value, list):
+        return [_relocate_obj(item, sub_fn) for item in value]
+    if isinstance(value, dict):
+        return {key: _relocate_obj(val, sub_fn) for key, val in value.items()}
+    return value
+
+
+def _re_attest_relocated_python(
+    config_root: Path,
+    expected_python: dict[str, Any],
+    sub_fn: Callable[[str], str],
+) -> dict[str, Any]:
+    python = runtime_installer.managed_python_path(config_root)
+    if not python.exists():
+        raise PosixInstallError("RELOCATE_PYTHON_MISSING", "relocate-home-prefix")
+    relocated_probe = sub_fn(str(expected_python.get("probe_executable", "")))
+    if relocated_probe != str(python):
+        raise PosixInstallError("RELOCATE_PYTHON_LAUNCHER_MISMATCH", "relocate-home-prefix")
+    static = runtime_installer._python_launcher_identity(
+        runtime_installer.absolute_path(config_root),
+        runtime_installer.absolute_path(python),
+    )
+    probe_code = (
+        "import json,platform,sys; "
+        "print(json.dumps({'version':[sys.version_info.major,sys.version_info.minor,sys.version_info.micro],"
+        "'implementation':platform.python_implementation(),'executable':sys.executable,'base_prefix':sys.base_prefix},"
+        "sort_keys=True,separators=(',',':')))"
+    )
+    completed = subprocess.run(
+        [str(python), "-I", "-S", "-c", probe_code],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise PosixInstallError("RELOCATE_PYTHON_PROBE_FAILED", "relocate-home-prefix")
+    probe = json.loads(completed.stdout)
+    if (
+        list(probe.get("version", [])) != list(expected_python.get("version", []))
+        or probe.get("implementation") != expected_python.get("implementation")
+        or str(probe.get("base_prefix", "")) != sub_fn(str(expected_python.get("base_prefix", "")))
+    ):
+        raise PosixInstallError("RELOCATE_PYTHON_IDENTITY_MISMATCH", "relocate-home-prefix")
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        **static,
+        "version": list(probe["version"]),
+        "implementation": str(probe["implementation"]),
+        "probe_executable": str(probe["executable"]),
+        "base_prefix": str(probe["base_prefix"]),
+    }
+    payload["attestation_sha256"] = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return payload
+
+
+def relocate_home_prefix(
+    spec: dict[str, Any],
+    paths: dict[str, Path],
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    config_root = paths["config_root"]
+    old_prefix: str = spec["old_prefix"]
+    new_prefix: str = spec["new_prefix"]
+    pattern: re.Pattern[str] = spec["pattern"]
+    sub_fn = lambda text: pattern.sub(new_prefix, text)
+    backup_dir: Path | None = spec["backup_dir"]
+
+    if not dry_run and backup_dir is not None:
+        receipt_path = backup_dir / "relocation-receipt.json"
+        if receipt_path.is_file() and not receipt_path.is_symlink():
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if (
+                receipt.get("ok") is True
+                and receipt.get("old_prefix") == old_prefix
+                and receipt.get("new_prefix") == new_prefix
+                and receipt.get("config_root") == str(config_root)
+            ):
+                return {**receipt, "reused": True}
+            raise PosixInstallError("RELOCATE_RECEIPT_MISMATCH", "relocate-home-prefix")
+        if backup_dir.exists() or backup_dir.is_symlink():
+            raise PosixInstallError("RELOCATE_BACKUP_DIR_EXISTS", "relocate-home-prefix")
+
+    file_updates: list[tuple[Path, bytes, bytes]] = []
+    anchor_path = config_root / "config" / "runtime-anchor.json"
+    manifest_path = config_root / "config" / "runtime-manifest.json"
+    transition_path = config_root / "config" / "runtime-transition.json"
+    new_anchor_sha256 = ""
+    if anchor_path.is_file():
+        anchor_raw = anchor_path.read_bytes()
+        anchor_obj = _relocate_obj(json.loads(anchor_raw.decode("utf-8")), sub_fn)
+        if str(anchor_obj.get("runtime_root", "")) != str(config_root):
+            raise PosixInstallError("RELOCATE_ANCHOR_MISMATCH", "relocate-home-prefix")
+        new_anchor_raw = (json.dumps(anchor_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        new_anchor_sha256 = hashlib.sha256(new_anchor_raw if new_anchor_raw != anchor_raw else anchor_raw).hexdigest()
+        if new_anchor_raw != anchor_raw:
+            file_updates.append((anchor_path, anchor_raw, new_anchor_raw))
+
+    if manifest_path.is_file():
+        manifest_raw = manifest_path.read_bytes()
+        manifest_obj = json.loads(manifest_raw.decode("utf-8"))
+        for key in ("runtime_root", "source_repo"):
+            if isinstance(manifest_obj.get(key), str):
+                manifest_obj[key] = sub_fn(manifest_obj[key])
+        if new_anchor_sha256 and "runtime_anchor_sha256" in manifest_obj:
+            manifest_obj["runtime_anchor_sha256"] = new_anchor_sha256
+        new_manifest_raw = (json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if new_manifest_raw != manifest_raw:
+            file_updates.append((manifest_path, manifest_raw, new_manifest_raw))
+
+    if transition_path.is_file():
+        transition_raw = transition_path.read_bytes()
+        orig_transition = json.loads(transition_raw.decode("utf-8"))
+        transition_obj = _relocate_obj(orig_transition, sub_fn)
+        if new_anchor_sha256 and "runtime_anchor_sha256" in transition_obj:
+            transition_obj["runtime_anchor_sha256"] = new_anchor_sha256
+        for att_key in ("preflight_attestation", "bootstrap_attestation"):
+            orig_att = orig_transition.get(att_key)
+            target_att = transition_obj.get(att_key)
+            if isinstance(orig_att, dict) and isinstance(target_att, dict) and isinstance(orig_att.get("runtime_python"), dict):
+                target_att["runtime_python"] = _re_attest_relocated_python(
+                    config_root,
+                    orig_att["runtime_python"],
+                    sub_fn,
+                )
+        new_transition_raw = (json.dumps(transition_obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        if new_transition_raw != transition_raw:
+            file_updates.append((transition_path, transition_raw, new_transition_raw))
+
+    extra_text_paths: list[Path] = [
+        config_root / "config" / "system-invariants.json",
+        config_root / "config" / "claude-hooks.json",
+        config_root / "config" / "audit-launchagent-transactions.jsonl",
+        *sorted((config_root / "backups").glob("runtime-*/transaction.jsonl")),
+    ]
+    la_tx_path = config_root / "config" / "audit-launchagent-transactions.jsonl"
+    if la_tx_path.is_file():
+        seen_journals: set[Path] = set()
+        for raw_line in la_tx_path.read_text(encoding="utf-8").splitlines():
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+            jpath = Path(sub_fn(str(row.get("journal_path", ""))))
+            if jpath.is_relative_to(config_root) and jpath.is_file() and jpath not in seen_journals:
+                seen_journals.add(jpath)
+                extra_text_paths.append(jpath)
+
+    for text_path in extra_text_paths:
+        if not text_path.is_file():
+            continue
+        before_bytes = text_path.read_bytes()
+        before_text = before_bytes.decode("utf-8")
+        after_text = sub_fn(before_text)
+        if after_text != before_text:
+            file_updates.append((text_path, before_bytes, after_text.encode("utf-8")))
+
+    sql_counts: dict[str, int] = {}
+    state_db = paths["state"]
+    if state_db.is_file():
+        conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True)
+        try:
+            existing_tables = {
+                str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            for tbl, col in RELOCATABLE_STATE_PATH_COLUMNS:
+                if tbl not in existing_tables:
+                    continue
+                cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    continue
+                matched = sum(
+                    1
+                    for (val,) in conn.execute(f"SELECT {col} FROM {tbl} WHERE {col} IS NOT NULL").fetchall()
+                    if isinstance(val, str) and sub_fn(val) != val
+                )
+                if matched:
+                    sql_counts[f"{tbl}.{col}"] = matched
+            memory_root = spec.get("memory_root")
+            if (
+                isinstance(memory_root, Path)
+                and str(memory_root).startswith(new_prefix + "/")
+                and "generated_index_closeout_transactions" in existing_tables
+            ):
+                old_mem_root = old_prefix + str(memory_root)[len(new_prefix) :]
+                old_vault_sha = hashlib.sha256(old_mem_root.encode("utf-8")).hexdigest()
+                v_matched = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM generated_index_closeout_transactions WHERE vault_root_sha256=?",
+                        (old_vault_sha,),
+                    ).fetchone()[0]
+                )
+                if v_matched:
+                    sql_counts["generated_index_closeout_transactions.vault_root_sha256"] = v_matched
+        finally:
+            conn.close()
+
+    git_manifest_updates: list[tuple[Path, bytes, bytes]] = []
+    git_root = spec.get("git_root")
+    if isinstance(git_root, Path) and str(git_root).startswith(new_prefix + "/"):
+        old_git_root = old_prefix + str(git_root)[len(new_prefix) :]
+        old_git_sha = hashlib.sha256(old_git_root.encode("utf-8")).hexdigest()
+        new_git_sha = hashlib.sha256(str(git_root.resolve()).encode("utf-8")).hexdigest()
+        rec_root = git_root / ".git" / "agent-memory-closeout-recovery"
+        if rec_root.is_dir() and not rec_root.is_symlink():
+            for mf in sorted(rec_root.glob("*.manifest.json")):
+                if mf.is_symlink() or not mf.is_file():
+                    continue
+                txid = mf.name[: -len(".manifest.json")]
+                if (rec_root / f"{txid}.outcome.json").exists():
+                    continue
+                mf_raw = mf.read_bytes()
+                mf_obj = json.loads(mf_raw.decode("utf-8"))
+                if mf_obj.get("repo_root_sha256") == old_git_sha:
+                    mf_obj["repo_root_sha256"] = new_git_sha
+                    new_mf_raw = json.dumps(mf_obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    git_manifest_updates.append((mf, mf_raw, new_mf_raw))
+
+    summary = {
+        "ok": True,
+        "old_prefix": old_prefix,
+        "new_prefix": new_prefix,
+        "config_root": str(config_root),
+        "files_changed": [str(item[0].relative_to(config_root)) for item in file_updates],
+        "git_recovery_manifests_changed": [item[0].name for item in git_manifest_updates],
+        "sqlite_rows_changed": sql_counts,
+        "pending_changes": len(file_updates) + len(git_manifest_updates) + sum(sql_counts.values()),
+    }
+    if dry_run:
+        return summary
+
+    assert backup_dir is not None
+    ensure_private_directory(backup_dir, harden_existing=True)
+    files_bkp_root = backup_dir / "files"
+    for target_path, before_bytes, _after_bytes in file_updates:
+        rel = target_path.relative_to(config_root)
+        dest = files_bkp_root / rel
+        ensure_private_directory(dest.parent, harden_existing=True)
+        dest.write_bytes(before_bytes)
+        os.chmod(dest, 0o600)
+    if git_manifest_updates:
+        git_bkp_root = backup_dir / "git-recovery"
+        ensure_private_directory(git_bkp_root, harden_existing=True)
+        for mf_path, before_bytes, after_bytes in git_manifest_updates:
+            dest = git_bkp_root / mf_path.name
+            dest.write_bytes(before_bytes)
+            os.chmod(dest, 0o600)
+            tmp_mf = mf_path.with_name(f".tmp.{mf_path.name}.{os.getpid()}.{uuid.uuid4().hex}")
+            fd = os.open(tmp_mf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb", closefd=True) as handle:
+                handle.write(after_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_mf, mf_path)
+    if sql_counts and state_db.is_file():
+        db_bkp = backup_dir / "state.sqlite.pre-relocate"
+        src_conn = sqlite3.connect(str(state_db))
+        dst_conn = sqlite3.connect(str(db_bkp))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        os.chmod(db_bkp, 0o600)
+
+    for target_path, _before_bytes, after_bytes in file_updates:
+        orig_mode = stat.S_IMODE(target_path.lstat().st_mode)
+        tmp_path = target_path.with_name(f".tmp.{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}")
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, orig_mode or 0o600)
+        with os.fdopen(fd, "wb", closefd=True) as handle:
+            handle.write(after_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+
+    if sql_counts and state_db.is_file():
+        wconn = sqlite3.connect(str(state_db))
+        try:
+            for tbl, col in RELOCATABLE_STATE_PATH_COLUMNS:
+                key = f"{tbl}.{col}"
+                if key not in sql_counts:
+                    continue
+                rows = wconn.execute(f"SELECT rowid, {col} FROM {tbl} WHERE {col} IS NOT NULL").fetchall()
+                for row_id, val in rows:
+                    if isinstance(val, str):
+                        updated_val = sub_fn(val)
+                        if updated_val != val:
+                            wconn.execute(f"UPDATE {tbl} SET {col}=? WHERE rowid=?", (updated_val, row_id))
+            if "generated_index_closeout_transactions.vault_root_sha256" in sql_counts:
+                memory_root = spec["memory_root"]
+                old_mem_root = old_prefix + str(memory_root)[len(new_prefix) :]
+                old_vault_sha = hashlib.sha256(old_mem_root.encode("utf-8")).hexdigest()
+                new_vault_sha = hashlib.sha256(str(memory_root.resolve()).encode("utf-8")).hexdigest()
+                wconn.execute(
+                    "UPDATE generated_index_closeout_transactions SET vault_root_sha256=? WHERE vault_root_sha256=?",
+                    (new_vault_sha, old_vault_sha),
+                )
+            wconn.commit()
+        finally:
+            wconn.close()
+
+    receipt_payload = {**summary, "backup_dir": str(backup_dir), "reused": False}
+    receipt_file = backup_dir / "relocation-receipt.json"
+    receipt_file.write_text(json.dumps(receipt_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.chmod(receipt_file, 0o600)
+    return receipt_payload
+
+
 def plan(args: argparse.Namespace) -> dict[str, Any]:
+    observation_options = observability_plan_options(args)
     paths = private_paths(args)
+    relocate_spec = parse_relocate_home_prefix(args, paths, require_backup_dir=False)
+    if relocate_spec is not None:
+        relocate_report = relocate_home_prefix(relocate_spec, paths, dry_run=True)
+        if relocate_report["pending_changes"] > 0:
+            return {
+                "ok": True,
+                "status": "relocation_planned",
+                "mutation": "none",
+                "relocate_home_prefix": relocate_report,
+                "required_inputs": ["--relocate-backup-dir NEW_PRIVATE_DIRECTORY"],
+            }
     selected_hosts, publish_policy = host_policy(args)
     source_python = select_supported_python(args, paths)
     discovered = discover_installation(args, paths, source_python=source_python)
@@ -2236,6 +2835,14 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         assert isinstance(configured, dict)
         report["configured_paths"] = {key: str(value) for key, value in configured.items()}
         report["config_plan"] = source_config_plan(source_python, environment)
+        transition = runtime_upgrade_transition(report["config_plan"])
+        report["runtime_upgrade_transition"] = transition
+        if transition.get("status") != "not_applicable":
+            report["ok"] = False
+            report["status"] = "blocked"
+            report["blocked_reason_code"] = str(
+                transition.get("reason_code") or "RUNTIME_UPGRADE_TRANSITION_BLOCKED"
+            )
         state_plan = source_state_plan(source_python, environment)
         report["state_plan"] = state_plan
         if option_text(args, "committed_recovery_file"):
@@ -2248,6 +2855,12 @@ def plan(args: argparse.Namespace) -> dict[str, Any]:
         decisions = state_plan.get("plan", {}).get("disposition_template", {}).get("decisions", [])
         if decisions:
             report["required_inputs"].append("--disposition-file REVIEWED_PLAN_JSON")
+        if observation_options is not None:
+            report["observability_plan"] = source_observability_plan(
+                source_python, environment, **observation_options,
+            )
+    elif observation_options is not None:
+        raise PosixInstallError("OBSERVABILITY_PLAN_UPGRADE_REQUIRED", "observability-plan")
     return report
 
 
@@ -2282,6 +2895,13 @@ def apply(args: argparse.Namespace) -> dict[str, Any]:
             paths["state_backup"], "STATE_BACKUP_EXISTS", owner_stage="state-apply"
         )
         source_preflight["config_plan"] = source_config_plan(source_python, environment)
+        transition = runtime_upgrade_transition(source_preflight["config_plan"])
+        if transition.get("status") != "not_applicable":
+            raise PosixInstallError(
+                str(transition.get("reason_code") or "RUNTIME_UPGRADE_TRANSITION_BLOCKED"),
+                "runtime-upgrade-transition",
+                evidence={"runtime_upgrade_transition": transition},
+            )
         source_preflight["state_plan"] = source_state_plan(source_python, environment)
         if option_text(args, "committed_recovery_file"):
             source_preflight["committed_recovery"] = verify_committed_recovery_file(
@@ -2642,6 +3262,12 @@ def apply_with_orchestration_transaction(args: argparse.Namespace) -> dict[str, 
             timeout_message="INSTALL_ALREADY_RUNNING",
         )
         with lock_context:
+            relocate_spec = parse_relocate_home_prefix(args, paths, require_backup_dir=True)
+            relocate_result = (
+                relocate_home_prefix(relocate_spec, paths, dry_run=False)
+                if relocate_spec is not None
+                else None
+            )
             projection = _install_input_projection(args, paths)
             fingerprint = _install_input_sha256(projection)
             events = _read_install_journal(journal)
@@ -2929,9 +3555,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--audit-backup", default="")
     parser.add_argument("--disposition-file", default="")
     parser.add_argument("--committed-recovery-file", default="", help="Reviewed exact committed-write recovery plan; applied inside the backed-up state migration.")
+    parser.add_argument("--include-observability-details", action="store_true", help="Plan-only private, read-only use-ledger gap details; requires an explicit timeframe.")
+    parser.add_argument("--observability-since", default="", help="Timezone-aware ISO start, normally the current Shadow epoch start.")
+    parser.add_argument("--observability-details-limit", type=int, default=100)
+    parser.add_argument("--observability-details-offset", type=int, default=0)
     parser.add_argument("--hook-backup-dir", default="")
     parser.add_argument("--launchagent-backup-dir", default="")
-    parser.add_argument("--host", action="append", choices=("codex", "claude"), default=[])
+    parser.add_argument(
+        "--relocate-home-prefix",
+        default="",
+        metavar="OLD:NEW",
+        help="Governed host home-directory relocation prefix pair (e.g. /Users/old:/Users/new).",
+    )
+    parser.add_argument(
+        "--relocate-backup-dir",
+        default="",
+        help="Unused private backup directory beneath <config-root>/backups for --relocate-home-prefix.",
+    )
+    parser.add_argument("--host", action="append", choices=agent_hosts.AGENT_HOSTS, default=[])
     parser.add_argument("--no-host-hooks", action="store_true")
     parser.add_argument("--user-id", default="demo-user")
     parser.add_argument("--agent-id", default="shared")
@@ -2960,6 +3601,9 @@ def main() -> int:
                 "INSTALL_SUPERSEDE_APPLY_ONLY",
                 "orchestration-supersede",
             )
+        observation_options = observability_plan_options(args)
+        if not args.plan and observation_options is not None:
+            raise PosixInstallError("OBSERVABILITY_DETAILS_PLAN_ONLY", "observability-plan")
         payload = plan(args) if args.plan else apply_with_orchestration_transaction(args)
     except (OSError, subprocess.SubprocessError, PosixInstallError) as exc:
         payload = {

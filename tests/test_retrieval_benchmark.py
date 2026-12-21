@@ -222,6 +222,139 @@ class RetrievalBenchmarkDatasetTests(unittest.TestCase):
             "success_attestation_forbids_case_selection",
         )
 
+    def test_carryforward_attestation_cannot_select_cases_or_combine_modes(self) -> None:
+        for parsed, error in (
+            (
+                Namespace(attest_carryforward=True, case_id=["only-one"], json=True),
+                "success_attestation_forbids_case_selection",
+            ),
+            (
+                Namespace(attest_success=True, attest_carryforward=True, case_id=[], json=True),
+                "success_attestation_modes_are_exclusive",
+            ),
+        ):
+            stream = io.StringIO()
+            with self.subTest(error=error), mock.patch.object(
+                benchmark, "parse_args", return_value=parsed
+            ), redirect_stdout(stream):
+                self.assertEqual(benchmark.main(), 2)
+                self.assertEqual(json.loads(stream.getvalue())["error"], error)
+
+    def test_carryforward_attestation_routes_a_full_private_run_to_its_own_writer(self) -> None:
+        import agent_memory_shadow
+
+        expected_by_query = {
+            benchmark.MANDATORY_AUTO_ARCHIVE_QUERY: [benchmark.MANDATORY_AUTO_ARCHIVE_EXPECTED],
+            **{f"private quality case {index}": [f"工作流/fixture-{index}.md"] for index in range(2, 6)},
+        }
+        with tempfile.TemporaryDirectory(prefix="PRIVATE_RETRIEVAL_DIR_") as raw_tmp:
+            dataset = Path(raw_tmp) / "private-quality.json"
+            dataset.write_text(json.dumps({
+                "schema_version": 1,
+                "privacy": "private_local",
+                "cases": [
+                    {"id": f"case-{ordinal}", "query": query, "expected": expected, "required_at": 5}
+                    for ordinal, (query, expected) in enumerate(expected_by_query.items())
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            parsed = Namespace(
+                limit=5,
+                json=True,
+                no_vector=False,
+                case_id=[],
+                benchmark_file=str(dataset),
+                show_private_details=False,
+                lock_timeout=2.0,
+                production_chain=True,
+                runs=3,
+                attest_success=False,
+                attest_carryforward=True,
+            )
+
+            @contextmanager
+            def no_op_lock(*, exclusive: bool, timeout: float):
+                del exclusive, timeout
+                yield
+
+            binding = {
+                "model": "fake-model",
+                "model_revision": "a" * 40,
+                "embedding_dim": 768,
+                "model_manifest_sha256": "b" * 64,
+                "binding_id": "c" * 64,
+            }
+            zvec_module = mock.Mock(
+                unsafe=True,
+                DEFAULT_COLLECTION_PATH=Path("/fake/zvec"),
+                DEFAULT_EMBEDDING_DIM=768,
+                DEFAULT_MODEL="fake-model",
+                DEFAULT_MODEL_REVISION="a" * 40,
+                DEFAULT_MODEL_MANIFEST=Path("/fake/model-manifest.json"),
+                DEFAULT_REQUIRE_LOCAL_MODEL=True,
+                DEFAULT_DEVICE="cpu",
+                zvec_lock=no_op_lock,
+                connect=mock.Mock(return_value=mock.Mock()),
+                ZvecStore=mock.Mock(return_value=mock.Mock()),
+                EmbeddingGemmaEmbedder=mock.Mock(),
+                resolve_embedding_binding=mock.Mock(return_value=binding),
+                assert_index_binding=mock.Mock(),
+                assert_schema_ready=mock.Mock(),
+            )
+            statuses = iter(["started", *(["reused"] * 14)])
+
+            def hybrid(query: str, _limit: int, *, current_project: str = ""):
+                del current_project
+                return expected_by_query[query], {
+                    "degraded": False,
+                    "all_failed": False,
+                    "v1_result_memory_ids": ["1" * 64],
+                    "v2_result_memory_ids": ["1" * 64],
+                    "worker_status": next(statuses),
+                    "worker_restart_count": 0,
+                }
+
+            stream = io.StringIO()
+            with (
+                mock.patch.object(benchmark, "parse_args", return_value=parsed),
+                mock.patch.object(benchmark, "load_module", side_effect=[object(), zvec_module]),
+                mock.patch.object(
+                    benchmark, "run_sqlite", new=lambda _index, query, _limit: expected_by_query[query]
+                ),
+                mock.patch.object(
+                    benchmark, "run_vector", new=lambda *args, **_kwargs: expected_by_query[args[4]]
+                ),
+                mock.patch.object(benchmark, "run_hybrid", side_effect=hybrid),
+                mock.patch.object(
+                    benchmark,
+                    "run_canonical",
+                    new=lambda query, _limit, **_kwargs: (expected_by_query[query], {"degraded": False}),
+                ),
+                mock.patch.object(benchmark, "isolated_worker_socket_base", return_value=Path(raw_tmp) / "w.sock"),
+                mock.patch.object(benchmark, "shutdown_isolated_worker", return_value=True),
+                mock.patch.object(benchmark, "record_required_shadow_observation", return_value=True),
+                mock.patch.object(agent_memory_shadow, "production_config_sha256", return_value="e" * 64),
+                mock.patch.object(
+                    agent_memory_shadow,
+                    "write_carryforward_benchmark_attestation",
+                    return_value={"ok": True, "carryforward_benchmark_attestation_sha256": "f" * 64},
+                ) as carryforward_writer,
+                mock.patch.object(agent_memory_shadow, "write_benchmark_attestation") as epoch_writer,
+                redirect_stdout(stream),
+            ):
+                self.assertEqual(benchmark.main(), 0)
+
+        payload = json.loads(stream.getvalue())
+        self.assertFalse(payload["gate_failures"])
+        self.assertTrue(payload["carryforward_attestation"]["ok"])
+        self.assertNotIn("success_attestation", payload)
+        epoch_writer.assert_not_called()
+        carryforward_writer.assert_called_once()
+        self.assertEqual(
+            carryforward_writer.call_args.kwargs["dataset_sha256"],
+            payload["dataset"]["sha256"],
+        )
+        self.assertEqual(carryforward_writer.call_args.kwargs["production_config_digest"], "e" * 64)
+
     def test_required_set_fingerprint_and_mandatory_case_are_content_bound(self) -> None:
         cases = [{
             "id": "mandatory",

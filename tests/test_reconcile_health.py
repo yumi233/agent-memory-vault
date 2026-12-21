@@ -138,36 +138,6 @@ class ReconcileHealthTests(unittest.TestCase):
                 if not process_ok:
                     self.assertTrue(warnings)
 
-    def test_ailu_candidate_lane_reports_lexical_health(self) -> None:
-        import agent_memory_retrieve as memory_retrieve
-
-        for lane_status, expected in (("ok", "ok"), ("failed", "error")):
-            with self.subTest(lane_status=lane_status):
-                namespace = Namespace(
-                    _backend_status={"legacy_sqlite": lane_status, "zvec": "disabled"},
-                    _effective_ranking_version="hybrid-v1",
-                )
-                with (
-                    mock.patch.object(
-                        memory_retrieve,
-                        "validate_ailu_scope_request",
-                        return_value=("ailu", "example-project"),
-                    ),
-                    mock.patch.object(
-                        memory_retrieve,
-                        "_run_candidate_search",
-                        return_value=([], [], namespace),
-                    ),
-                ):
-                    rows, _warnings, backend_status = closeout.search_memory(
-                        "ordinary query",
-                        app_id="ailu",
-                        project_id="example-project",
-                        canonical_actor="ailu",
-                    )
-                self.assertEqual(rows, [])
-                self.assertEqual(backend_status["sqlite"]["status"], expected)
-
     def test_unhealthy_sqlite_blocks_prewrite_and_intent_creation(self) -> None:
         with tempfile.TemporaryDirectory() as raw_tmp:
             state_db = Path(raw_tmp) / "state.sqlite"

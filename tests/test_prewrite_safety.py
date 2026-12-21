@@ -306,6 +306,33 @@ class SourceSafetyTests(unittest.TestCase):
         self.assertNotIn("password", str(payload))
         self.assertNotIn("abcdefghijklmnopqrstuvwxyz", stored)
 
+    def test_prewrite_reconciliation_search_is_not_logged_as_retrieval(self) -> None:
+        args = Namespace(
+            prewrite="A plain deployment note about a staging rollout window.",
+            source_class="user_direct",
+            knowledge_kind="fact",
+            asserted_by="user",
+            evidence_ref="",
+            actor="codex",
+            trigger="test",
+            session_id="session",
+            limit=5,
+            no_zvec=True,
+            create_intent=False,
+            proposal_file="",
+            target_file="",
+        )
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            state_db = Path(raw_tmp) / "state.sqlite"
+            initialize_full_state(state_db)
+            with (
+                mock.patch.object(closeout, "STATE_DB", state_db),
+                mock.patch.object(closeout, "search_memory", return_value=([], [])) as search_mock,
+            ):
+                closeout.run_prewrite(args)
+        search_mock.assert_called_once()
+        self.assertIs(search_mock.call_args.kwargs["read_only"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

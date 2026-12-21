@@ -102,6 +102,328 @@ def claude_hook_specs() -> dict[str, HookSpec]:
     }
 
 
+ANTIGRAVITY_PLUGIN_NAME = "agent-memory"
+ANTIGRAVITY_HOOK_NAME = "agent-memory-closeout"
+ANTIGRAVITY_DOCUMENT_MAX_BYTES = 1024 * 1024
+ANTIGRAVITY_PLUGIN_MARKERS = (
+    Path("plugin.json"),
+    Path(".antigravity-plugin") / "plugin.json",
+    Path(".gemini-plugin") / "plugin.json",
+)
+
+
+def antigravity_stop_hook_spec() -> HookSpec:
+    """Return the one managed Antigravity Stop contract used by every gate.
+
+    Antigravity runs plugin hooks through ``sh -c`` from the plugin directory
+    and sends a camelCase JSON payload whose ``conversationId`` is the same id
+    it exports to ``run_command`` children as ``ANTIGRAVITY_CONVERSATION_ID``.
+    """
+
+    return HookSpec(
+        "antigravity",
+        "stop-hook",
+        (
+            "--protocol", "antigravity", "--event", "stop-hook",
+            "--auto-closeout", "--timeout", "300",
+        ),
+        320,
+    )
+
+
+def antigravity_config_root(home: Path | None = None) -> Path:
+    """Antigravity's global customization root (plugins live beneath it)."""
+
+    return (home if home is not None else Path.home()) / ".gemini" / "config"
+
+
+def antigravity_plugin_dir(home: Path | None = None) -> Path:
+    return antigravity_config_root(home) / "plugins" / ANTIGRAVITY_PLUGIN_NAME
+
+
+def antigravity_installed(home: Path | None = None) -> bool:
+    root = antigravity_config_root(home)
+    return root.is_dir() and not root.is_symlink()
+
+
+def default_required_hosts(home: Path | None = None) -> tuple[str, ...]:
+    """Hosts that ``--require-host-hooks`` attests on this machine.
+
+    Codex and Claude are always required.  Antigravity is required only where
+    its global customization root exists, so an installation without it keeps
+    the former two-host contract.
+    """
+
+    hosts = ["claude", "codex"]
+    if antigravity_installed(home):
+        hosts.append("antigravity")
+    return tuple(sorted(hosts))
+
+
+def _read_bounded_json(path: Path) -> tuple[object, str]:
+    """Return ``(payload, problem)`` without following a symlinked file."""
+
+    try:
+        if path.is_symlink():
+            return None, "symlink"
+        if not path.exists():
+            return None, "missing"
+        if not path.is_file():
+            return None, "not_file"
+        if path.stat().st_size > ANTIGRAVITY_DOCUMENT_MAX_BYTES:
+            return None, "too_large"
+        return json.loads(path.read_text(encoding="utf-8-sig")), ""
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "unreadable"
+
+
+def _antigravity_plugin_enabled_flags(home: Path | None = None) -> dict[str, bool]:
+    payload, _problem = _read_bounded_json(antigravity_config_root(home) / "config.json")
+    plugins = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(plugins, dict):
+        return {}
+    return {
+        str(name): not (isinstance(value, dict) and value.get("enabled") is False)
+        for name, value in plugins.items()
+    }
+
+
+def antigravity_hook_documents(home: Path | None = None) -> list[dict[str, Any]]:
+    """Read every global Antigravity hook document, side-effect free.
+
+    Covered: ``~/.gemini/config/hooks.json`` and each plugin directory under
+    ``~/.gemini/config/plugins``.  Plugins registered from other folders via
+    ``plugins.json`` and per-project ``.agents/hooks.json`` files are outside
+    this bounded scan.
+    """
+
+    root = antigravity_config_root(home)
+    flags = _antigravity_plugin_enabled_flags(home)
+    documents: list[dict[str, Any]] = []
+    global_hooks = root / "hooks.json"
+    if global_hooks.exists() or global_hooks.is_symlink():
+        payload, problem = _read_bounded_json(global_hooks)
+        documents.append({
+            "label": "global",
+            "path": str(global_hooks),
+            "managed": False,
+            "enabled": not problem,
+            "problem": problem,
+            "payload": payload,
+        })
+    plugins_dir = root / "plugins"
+    try:
+        children = sorted(
+            plugins_dir.iterdir() if plugins_dir.is_dir() and not plugins_dir.is_symlink() else [],
+            key=lambda item: item.name,
+        )
+    except OSError:
+        children = []
+    for child in children:
+        managed = child.name == ANTIGRAVITY_PLUGIN_NAME
+        if child.is_symlink() or not child.is_dir():
+            if managed:
+                documents.append({
+                    "label": f"plugin:{child.name}",
+                    "path": str(child / "hooks.json"),
+                    "managed": True,
+                    "enabled": False,
+                    "problem": "plugin_dir_unsafe",
+                    "payload": None,
+                })
+            continue
+        has_marker = any(
+            (child / marker).is_file() and not (child / marker).is_symlink()
+            for marker in ANTIGRAVITY_PLUGIN_MARKERS
+        )
+        hooks_path = child / "hooks.json"
+        if not (hooks_path.exists() or hooks_path.is_symlink()):
+            if managed:
+                documents.append({
+                    "label": f"plugin:{child.name}",
+                    "path": str(hooks_path),
+                    "managed": True,
+                    "enabled": False,
+                    "problem": "missing",
+                    "payload": None,
+                })
+            continue
+        payload, problem = _read_bounded_json(hooks_path)
+        if not has_marker and not problem:
+            problem = "plugin_manifest_missing"
+        plugin_enabled = flags.get(child.name, True)
+        documents.append({
+            "label": f"plugin:{child.name}",
+            "path": str(hooks_path),
+            "managed": managed,
+            "enabled": bool(not problem and plugin_enabled),
+            "problem": problem or ("" if plugin_enabled else "plugin_disabled"),
+            "payload": payload,
+        })
+    return documents
+
+
+def _antigravity_stop_entries(document: object) -> list[tuple[dict[str, Any], bool, bool]]:
+    """Return ``(handler, disabled, grouped)`` for every Stop handler.
+
+    Antigravity's Stop event is flat (a list of handler objects).  A grouped
+    ``{"hooks": [...]}`` wrapper is reported so the classifier can treat a
+    managed route inside it as non-canonical instead of silently trusting it.
+    """
+
+    if not isinstance(document, dict):
+        return []
+    entries: list[tuple[dict[str, Any], bool, bool]] = []
+    for spec in document.values():
+        if not isinstance(spec, dict):
+            continue
+        named_disabled = spec.get("enabled") is False
+        handlers = spec.get("Stop")
+        if not isinstance(handlers, list):
+            continue
+        for handler in handlers:
+            if not isinstance(handler, dict):
+                continue
+            if isinstance(handler.get("hooks"), list):
+                group_disabled = named_disabled or _hook_node_disabled(handler)
+                entries.extend(
+                    (nested, group_disabled or _hook_node_disabled(nested), True)
+                    for nested in handler["hooks"]
+                    if isinstance(nested, dict)
+                )
+                continue
+            entries.append((handler, named_disabled or _hook_node_disabled(handler), False))
+    return entries
+
+
+def classify_antigravity_hooks(
+    documents: Iterable[dict[str, Any]],
+    *,
+    runtime_python: Path,
+    runtime_root: Path,
+) -> dict[str, Any]:
+    """Return a semantic proof that exactly one managed Stop route runs.
+
+    Healthy means one canonical route, owned by the managed ``agent-memory``
+    plugin, and no legacy, disabled, grouped, or duplicate Agent Memory route
+    in any scanned document.  Unrelated hooks never affect the result.
+    """
+
+    spec = antigravity_stop_hook_spec()
+    counts = {kind: 0 for kind in ROUTE_KINDS}
+    reasons: dict[str, int] = {}
+    managed_canonical = 0
+    managed_present = False
+    managed_problem = ""
+    disabled_count = 0
+    for document in documents:
+        managed = bool(document.get("managed"))
+        if managed:
+            managed_present = True
+            managed_problem = str(document.get("problem", ""))
+        enabled = bool(document.get("enabled"))
+        for entry, disabled, grouped in _antigravity_stop_entries(document.get("payload")):
+            result = classify_hook_entry(
+                entry,
+                runtime_python=runtime_python,
+                runtime_root=runtime_root,
+                spec=spec,
+            )
+            if result.kind != UNRELATED and (disabled or not enabled):
+                disabled_count += 1
+                result = RouteClassification(AMBIGUOUS, "HOOK_ROUTE_DISABLED")
+            elif result.kind != UNRELATED and grouped:
+                result = RouteClassification(AMBIGUOUS, "HOOK_ROUTE_GROUPED_UNSUPPORTED")
+            elif result.kind == CANONICAL and not managed:
+                result = RouteClassification(AMBIGUOUS, "HOOK_ROUTE_OUTSIDE_MANAGED_PLUGIN")
+            counts[result.kind] += 1
+            reasons[result.reason_code] = reasons.get(result.reason_code, 0) + 1
+            if result.kind == CANONICAL:
+                managed_canonical += 1
+    if not managed_present:
+        reasons["ANTIGRAVITY_PLUGIN_MISSING"] = reasons.get("ANTIGRAVITY_PLUGIN_MISSING", 0) + 1
+    elif managed_problem:
+        reasons[f"ANTIGRAVITY_PLUGIN_{managed_problem.upper()}"] = 1
+    healthy = bool(
+        managed_present
+        and not managed_problem
+        and counts[CANONICAL] == 1
+        and managed_canonical == 1
+        and counts[LEGACY] == 0
+        and counts[AMBIGUOUS] == 0
+    )
+    stop = {
+        "healthy": healthy,
+        "canonical_count": counts[CANONICAL],
+        "managed_canonical_count": managed_canonical,
+        "legacy_count": counts[LEGACY],
+        "ambiguous_count": counts[AMBIGUOUS],
+        "unrelated_count": counts[UNRELATED],
+        "disabled_count": disabled_count,
+        "reason_counts": reasons,
+    }
+    projection = {
+        key: stop[key]
+        for key in (
+            "healthy",
+            "canonical_count",
+            "managed_canonical_count",
+            "legacy_count",
+            "ambiguous_count",
+            "disabled_count",
+            "reason_counts",
+        )
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "healthy": healthy,
+        "events": {"Stop": stop},
+        "semantic_fingerprint_sha256": fingerprint,
+    }
+
+
+def classify_codex_hooks(
+    hooks: object,
+    *,
+    runtime_python: Path,
+    runtime_root: Path,
+) -> dict[str, Any]:
+    """Return a semantic proof for Codex's one managed Stop route.
+
+    Mirrors :func:`classify_claude_hooks`: unrelated Hooks (for example a
+    prompt hint) may change freely without invalidating Runtime readiness.
+    """
+
+    stop = classify_hook_event(
+        hooks,
+        "Stop",
+        runtime_python=runtime_python,
+        runtime_root=runtime_root,
+        spec=codex_stop_hook_spec(),
+    )
+    projection = {
+        key: stop[key]
+        for key in (
+            "healthy",
+            "canonical_count",
+            "legacy_count",
+            "ambiguous_count",
+            "disabled_count",
+            "reason_counts",
+        )
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(projection, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "healthy": bool(stop["healthy"]),
+        "events": {"Stop": stop},
+        "semantic_fingerprint_sha256": fingerprint,
+    }
+
+
 @dataclass(frozen=True)
 class RouteClassification:
     kind: str
@@ -148,6 +470,24 @@ class LaunchAgentSpec:
             "--notify",
             "--json",
         )
+
+
+def audit_week_start(now: dt.datetime) -> dt.datetime:
+    """Start of the current local Sunday-10:30 period, in UTC.
+
+    Resolve each local wall time separately so a DST transition does not turn
+    a calendar week into a fixed 168-hour interval. This shares the scheduler's
+    constants; a manual audit must not postpone the next scheduled week.
+    """
+
+    local = now.astimezone()
+    days_since = (local.isoweekday() % 7 - AUDIT_WEEKDAY) % 7
+    date = local.date() - dt.timedelta(days=days_since)
+    boundary = dt.datetime.combine(date, dt.time(AUDIT_HOUR, AUDIT_MINUTE)).astimezone()
+    if boundary > local:
+        date -= dt.timedelta(days=7)
+        boundary = dt.datetime.combine(date, dt.time(AUDIT_HOUR, AUDIT_MINUTE)).astimezone()
+    return boundary.astimezone(dt.timezone.utc)
 
 
 def lexical_path(value: str | os.PathLike[str]) -> str:
@@ -1261,11 +1601,12 @@ def parse_launchctl_print(text: str) -> dict[str, Any]:
         "program": "",
         "arguments": [],
         "runs": None,
+        "pid": None,
         "last_exit_code": None,
     }
     lines = text.splitlines()
     for line in lines:
-        match = re.match(r"^[ \t]*(state|program|runs|last exit code) = (.*)$", line)
+        match = re.match(r"^[ \t]*(state|program|runs|pid|last exit code) = (.*)$", line)
         if not match:
             continue
         key, raw = match.groups()
@@ -1276,6 +1617,11 @@ def parse_launchctl_print(text: str) -> dict[str, Any]:
         elif key == "runs" and detail["runs"] is None:
             try:
                 detail["runs"] = int(raw.strip())
+            except ValueError:
+                pass
+        elif key == "pid" and detail["pid"] is None:
+            try:
+                detail["pid"] = int(raw.strip())
             except ValueError:
                 pass
         elif key == "last exit code" and detail["last_exit_code"] is None:
@@ -1315,6 +1661,7 @@ def launchctl_health(
         "program": "",
         "arguments": [],
         "runs": None,
+        "pid": None,
         "last_exit_code": None,
     }
     expected = list(spec.program_arguments)
@@ -1333,11 +1680,13 @@ def launchctl_health(
         "program_exact": str(parsed.get("program", "")) == expected[0],
         "arguments_exact": exact_arguments,
         "runs": parsed.get("runs"),
+        "pid": parsed.get("pid"),
         "last_exit_code": parsed.get("last_exit_code"),
         "healthy": bool(
             print_returncode == 0
             and str(parsed.get("program", "")) == expected[0]
             and exact_arguments
+            and parsed.get("state") != "running"
             and parsed.get("last_exit_code") == 0
         ),
     }
@@ -1420,15 +1769,119 @@ def successful_audit_report_freshness(
         and payload.get("ok") is True
         and payload.get("status") == "ran"
     )
+    report = payload if isinstance(payload, dict) else {}
+    phase = report.get("phase", "complete")  # Pre-phase reports remain readable.
+    complete = phase == "complete"
+    autorun_ok = (
+        report.get("autorun_ok") is not False
+        and report.get("doctor_ok") is not False
+        and report.get("doctor_status") not in {"error", "pending"}
+    )
+    if "phase" in report:
+        autorun_ok = (
+            report.get("autorun_ok") is True
+            and report.get("doctor_ok") is True
+            and report.get("doctor_status") in {"ok", "warning"}
+        )
     reason_code = str(freshness.get("reason_code", ""))
     if not successful:
         reason_code = "AUDIT_REPORT_NOT_SUCCESSFUL"
+    elif not complete:
+        reason_code = "AUDIT_RUN_INCOMPLETE"
+    elif not autorun_ok:
+        reason_code = "AUDIT_DOCTOR_FAILED"
     return {
         **freshness,
         "successful": successful,
-        "healthy": bool(freshness.get("fresh") and successful),
+        "complete": complete,
+        "phase": phase,
+        "run_id": report.get("run_id", ""),
+        "runtime_identity": report.get("runtime_identity", ""),
+        "installation_verification": report.get("installation_verification"),
+        "autorun_ok": autorun_ok,
+        "healthy": bool(freshness.get("fresh") and successful and complete and autorun_ok),
         "reason_code": reason_code,
     }
+
+
+AUDIT_INSTALL_VERIFICATION_BINDINGS = (
+    "state_path", "fixed_state_sha256", "transaction_id", "journal_path",
+    "journal_sha256", "journal_events_sha256", "label", "plist_path",
+)
+
+
+def audit_install_verification_matches(
+    transaction: dict[str, Any], context: dict[str, Any] | None,
+) -> bool:
+    """Compare an independently validated deferred request, never health itself."""
+
+    return bool(
+        isinstance(transaction, dict) and isinstance(context, dict)
+        and re.fullmatch(r"[0-9a-f]{32}", str(context.get("transaction_id", "")))
+        and all(
+            re.fullmatch(r"[0-9a-f]{64}", str(context.get(key, "")))
+            for key in ("fixed_state_sha256", "journal_sha256", "journal_events_sha256", "runtime_identity")
+        )
+        and all(
+            isinstance(context.get(key), str) and context[key]
+            and transaction.get(key) == context[key]
+            for key in AUDIT_INSTALL_VERIFICATION_BINDINGS
+        )
+    )
+
+
+def audit_self_check_inflight(
+    detail: dict[str, Any], *, parent_pid: int, run_id: str,
+    installation_verification: dict[str, Any] | None = None,
+) -> bool:
+    """Recognize only the embedded check of this exact running audit.
+
+    This is NOT a healthy/ready verdict. The autorun may label this one check
+    pending while the standalone Doctor and installer continue to require a
+    completed exit-0 run. All route/configuration/report checks still apply.
+    """
+
+    if not isinstance(detail, dict) or any(
+        not isinstance(detail.get(key), dict)
+        for key in ("launchctl", "success_report", "classification", "scheduler_inventory", "transaction")
+    ):
+        return False
+    loaded = detail.get("launchctl", {})
+    report = detail.get("success_report", {})
+    transaction = detail.get("transaction", {})
+    transaction_allowed = transaction.get("healthy") is True
+    if not transaction_allowed:
+        transaction_allowed = bool(
+            transaction.get("healthy") is False
+            and transaction.get("status") == "deferred"
+            and transaction.get("child_status") == "deferred"
+            and transaction.get("reason_code") == "AUDIT_LAUNCHAGENT_TRANSACTION_DEFERRED"
+            and transaction.get("recovery_required_seen") is False
+            and audit_install_verification_matches(transaction, installation_verification)
+            and detail.get("label") == installation_verification.get("label")
+            and detail.get("plist_path") == installation_verification.get("plist_path")
+            and report.get("runtime_identity") == installation_verification.get("runtime_identity")
+            and report.get("installation_verification") == installation_verification
+        )
+    return bool(
+        parent_pid > 1
+        and run_id
+        and detail.get("configuration_complete") is True
+        and detail.get("classification", {}).get("kind") == CANONICAL
+        and detail.get("scheduler_inventory", {}).get("healthy") is True
+        and transaction_allowed
+        and detail.get("run_observed") is True
+        and loaded.get("loaded") is True
+        and loaded.get("query_ok") is True
+        and loaded.get("program_exact") is True
+        and loaded.get("arguments_exact") is True
+        and loaded.get("state") == "running"
+        and loaded.get("pid") == parent_pid
+        and report.get("fresh") is True
+        and report.get("successful") is True
+        and report.get("phase") == "content_complete"
+        and report.get("run_id") == run_id
+    )
 
 
 def audit_scheduler_health(

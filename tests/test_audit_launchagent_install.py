@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import sys
+import datetime as dt
+import json
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -40,6 +43,14 @@ class AuditLaunchAgentInstallTests(unittest.TestCase):
             stderr_path=self.runtime / "logs" / "err.log",
             working_directory=self.root,
         )
+        self.config_patch = mock.patch.object(installer, "load_config", return_value={})
+        self.config_patch.start()
+        self.addCleanup(self.config_patch.stop)
+        self.ready_patch = mock.patch.object(installer, "assert_runtime_ready", return_value={
+            "ready": True, "runtime_integrity_sha256": "c" * 64,
+        })
+        self.ready_patch.start()
+        self.addCleanup(self.ready_patch.stop)
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -66,6 +77,20 @@ class AuditLaunchAgentInstallTests(unittest.TestCase):
             "--json",
         ]
         return __import__("plistlib").dumps(payload, sort_keys=False)
+
+    def verified_kickstart(self, spec: automation.LaunchAgentSpec, _timeout: float) -> dict:
+        transaction = installer.launchagent_transaction_health(spec.runtime_root)
+        context = {key: transaction[key] for key in automation.AUDIT_INSTALL_VERIFICATION_BINDINGS}
+        context["runtime_identity"] = "c" * 64
+        report = spec.runtime_root / "reports/latest-audit.json"
+        report.parent.mkdir(exist_ok=True)
+        report.write_text(json.dumps({
+            "time": dt.datetime.now(dt.timezone.utc).isoformat(), "run_id": uuid.uuid4().hex,
+            "status": "ran", "phase": "complete", "ok": True, "autorun_ok": True,
+            "doctor_ok": True, "doctor_status": "warning", "runtime_identity": "c" * 64,
+            "installation_verification": context,
+        }))
+        return self.loaded(runs=2)
 
     def test_plan_is_read_only_and_classifies_legacy(self) -> None:
         self.spec.plist_path.parent.mkdir(parents=True)
@@ -268,7 +293,7 @@ class AuditLaunchAgentInstallTests(unittest.TestCase):
             mock.patch.object(installer, "current_launchctl_health", return_value=self.loaded(runs=2)),
             mock.patch.object(installer, "_bootout_if_loaded"),
             mock.patch.object(installer, "_bootstrap"),
-            mock.patch.object(installer, "_kickstart_and_wait", return_value=self.loaded(runs=2)),
+            mock.patch.object(installer, "_kickstart_and_wait", side_effect=self.verified_kickstart),
         ):
             completed = installer.finalize_install(
                 self.spec,
@@ -324,7 +349,7 @@ class AuditLaunchAgentInstallTests(unittest.TestCase):
                 mock.patch.object(
                     installer,
                     "_kickstart_and_wait",
-                    return_value=self.loaded(runs=2),
+                    side_effect=self.verified_kickstart,
                 ),
             ):
                 installer.finalize_install(
@@ -418,7 +443,7 @@ class AuditLaunchAgentInstallTests(unittest.TestCase):
             mock.patch.object(
                 installer,
                 "_kickstart_and_wait",
-                return_value=self.loaded(runs=2),
+                side_effect=self.verified_kickstart,
             ),
         ):
             completed = installer.finalize_install(

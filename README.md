@@ -1,26 +1,25 @@
-# Agent Memory Vault: Shared Memory for Claude Code and Codex
+# Mote
 
-**English** | [简体中文](./README.zh-CN.md)
+**Shared project memory for Claude Code, Codex, and Antigravity.**
+
+**English** | [简体中文](./README.zh-CN.md) · [Quick start](#quick-start) · [How it works](#design) · [Privacy](./docs/privacy.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 
-Agent Memory Vault is a local-first, Git-backed long-term memory system that Claude Code and Codex can safely share. Markdown remains the source of truth; SQLite provides structured and full-text retrieval; optional EmbeddingGemma + Zvec adds local semantic search.
+A decision you make in one session can guide the next, even when you switch tools. Mote keeps project decisions, preferences, and progress in a local folder of Markdown files you can read in any editor.
 
-The repository contains only reusable templates, scripts, and fictional examples. Your real memories, paths, credentials, project names, and conversation content stay in your private local vault.
+> **“The show has moved from October 16 to October 17.”**
+>
+> Ask Codex to record the new date. When you revise the tickets in Claude Code, it can look up that decision. When you update the schedule on the venue screens in Antigravity, it can check the same note.
 
 ## Why it exists
 
-AI coding agents are useful inside one session, but durable collaboration needs more than chat history. This project provides a verifiable memory lifecycle:
+- **Pick up where you left off.** Search the vault with SQLite full-text search, then read the relevant passage in the original Markdown. Optional local semantic search uses EmbeddingGemma and Zvec.
+- **See what changed.** Git tracks the history of each note. You can inspect the diff or restore an earlier version.
+- **Keep concurrent edits separate.** Mote checks that a note still matches the version an agent read before accepting its update. Each successful write leaves a receipt.
 
-- Start important work by retrieving only the relevant long-term context.
-- Preserve stable facts, decisions, workflows, project state, and agent lessons as readable Markdown.
-- Let Claude Code and Codex use one vault, one Git history, and one retrieval index.
-- Prevent sessions from accidentally committing each other's changes with session-scoped claims.
-- Validate high-impact writes with source checks, content-bound intents, approvals, and immutable receipts.
-- Keep every derived store rebuildable from Markdown.
-
-Obsidian is optional. The vault is an ordinary Markdown directory and works with any editor.
+Your private vault lives separately from this public repository. The repository ships scripts, templates, and fictional examples. Obsidian is optional.
 
 ## Design
 
@@ -30,11 +29,11 @@ Private Markdown vault (source of truth)
               ├── Git history and rollback
               ├── SQLite metadata + FTS search
               ├── optional EmbeddingGemma + Zvec semantic search
-              └── session claims, write intents, closeout, and audit
-                         │
-                 ┌───────┴───────┐
-                 │               │               │
-             Claude Code        Codex           Ailu
+              ├── session claims, write intents, closeout, and audit
+              │
+              ├───────────────┬───────────────┐
+              │               │               │
+         Claude Code        Codex        Antigravity
 ```
 
 The repository is organized around a small set of auditable components:
@@ -42,7 +41,7 @@ The repository is organized around a small set of auditable components:
 ```text
 templates/vault/                 reusable private-vault template
 scripts/bootstrap.py            create a local vault and Git baseline
-scripts/memoryctl               shared CLI for Claude Code and Codex
+scripts/memoryctl               shared CLI for all three agents
 scripts/agent_memory_index.py   SQLite index and full-text search
 scripts/agent_memory_search.py  unified keyword + optional vector search
 scripts/agent_memory_retrieve.py
@@ -62,7 +61,12 @@ See [Architecture](./docs/architecture.md), [Privacy](./docs/privacy.md), and [A
 
 ## Quick start
 
-Requirements: Python 3.10+ and Git.
+You'll need Python 3.10+ and Git. Clone the source and run the commands below from the repository root. Keep your private vault in a separate directory.
+
+```bash
+git clone https://github.com/mcncarl/Mote.git
+cd Mote
+```
 
 The recommended macOS/Linux entry point is read-only planning followed by one
 explicit apply. Choose host hooks explicitly; this example intentionally uses
@@ -87,8 +91,8 @@ JSON file when requested, then pass new, non-existing `--config-backup` and
 `--state-backup` paths plus `--disposition-file`. When the plan reports an
 existing audit ledger, also pass a new, non-existing `--audit-backup`; both
 SQLite backups are online snapshots and are never overwritten. To install lifecycle hooks,
-replace `--no-host-hooks` with `--host codex` and/or `--host claude`, and pass a
-new `--hook-backup-dir`. On macOS every apply also requires a separate, unused
+replace `--no-host-hooks` with any of `--host codex`, `--host claude`, and
+`--host antigravity`, and pass a new `--hook-backup-dir`. On macOS every apply also requires a separate, unused
 `--launchagent-backup-dir`. Any failed stage leaves the runtime non-ready.
 
 The entry point recognizes only two unambiguous modes: both private TOML and
@@ -108,8 +112,6 @@ only. Upgrade operators should use `install-posix.py`; do not run `bootstrap.py`
 against an existing Vault:
 
 ```bash
-git clone https://github.com/mcncarl/agent-memory-vault.git
-cd agent-memory-vault
 python3 scripts/install_runtime.py --config-root "$HOME/.config/agent-memory"
 test ! -e "$HOME/.config/agent-memory/config/agent-memory.toml" && \
   cp config/agent-memory.example.toml "$HOME/.config/agent-memory/config/agent-memory.toml"
@@ -154,23 +156,31 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 
 The installer accepts paths containing spaces or non-ASCII characters, creates a private virtual environment, installs a verifiable runtime, initializes the vault and indexes, and runs the built-in checks. See the complete [Windows guide](./docs/windows.md).
 
-## Share one vault between Claude Code and Codex
+## Share one vault across Claude Code, Codex, and Antigravity
 
 Keep one Markdown vault, one Git baseline, one SQLite database, one optional Zvec index, and one audit schedule. Each host needs only a thin adapter:
 
 - Codex reads the vault's shared `AGENTS.md`.
 - Claude Code imports the same file from `CLAUDE.md` with `@/absolute/path/to/AGENTS.md`.
 - Claude Code's native auto-memory should remain separate from the formal vault.
-- All hosts call `memoryctl` with their own actor and session identity. Supported automatic writers are exactly `codex`, `claude`, and `ailu`; unknown actors are rejected.
+- All hosts call `memoryctl` with their own actor and session identity. Supported automatic writers are exactly `codex`, `claude`, and `antigravity`; unknown actors are rejected.
+- Google Antigravity is the third interactive host. Its session is the conversation id that Antigravity exports to `run_command` children as `ANTIGRAVITY_CONVERSATION_ID` and sends to hooks as `conversationId`; `install-host-hooks --host antigravity` installs a dedicated `~/.gemini/config/plugins/agent-memory/` plugin with one Stop route. See [docs/automation.md](docs/automation.md#antigravity).
 
 ```bash
 scripts/memoryctl --actor codex search "project status" --limit 5
 
+# One-command Write Gateway wrapper (runs read-target -> prepare -> apply + closeout; --stdin keeps private note text out of process argv):
+printf '%s\n' "Verified the new timeout floor." | scripts/memw.py --actor codex note "项目/example.md" --stdin --section "当前有效摘要"
+scripts/memw.py --actor codex done --used 1
+
+# Or call the low-level JSON gateway directly:
 AGENT_MEMORY_SESSION_ID="host-session-id" \
 scripts/memoryctl --actor codex write read-target --json <<'JSON'
 {"schema_version":2,"target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project"}
 JSON
 ```
+
+`scripts/memw.py` is installed alongside `memoryctl` in the managed runtime (`~/.config/agent-memory/scripts/memw.py`): `memw.py note` appends a dated bullet to an existing section (prefer `--stdin` so private note content never enters local or remote SSH process arguments), `memw.py write` submits a full `--proposal` (with initial-SHA CAS pinning) or JSON `--ops` edit list, and `memw.py done` records candidate adoption/rejection dispositions in one call. Every write still traverses the full Write Gateway (`read-target` → `prepare` → `apply` + `closeout`) and verifies that the final receipt hash matches the submitted proposal.
 
 Use the returned full content and `read_token` to create one exact final proposal, then send it to `write prepare` and, after the required exact authorization, `write apply`. Apply carries the returned proposal hashes and monotonic `fencing_token`; successful apply runs scoped closeout itself. Claims are session-hashed projections of the active intent, not write permission. One canonical path has at most one live lease, and a late holder of an older fencing token cannot apply or close out.
 
@@ -207,15 +217,15 @@ scripts/memoryctl --actor codex retrieve --view section \
   --section-id s0002 --expected-sha256 '<outline-sha256>' --json
 ```
 
-Task observability is enabled for v4 installs and stores only one-way task/memory references, controlled labels, counters, and timestamps. Canonical retrieve automatically records the opened `memory_id` plus current content hash; it never stores query text, excerpts, answers, URLs, or raw session IDs. Every candidate must be declared `adopted`, `reference_only`, or `rejected`; tool observations, agent declarations, human labels, and independent-model labels remain separate in reports.
+Task observability is enabled for v4 installs and stores only one-way task/memory references, controlled labels, counters, and timestamps. Canonical retrieve automatically records the opened `memory_id` plus current content hash; it never stores query text, excerpts, answers, URLs, or raw session IDs. Objective retrieval does not prove adoption. Declare actual adoption against the opened version, and use `reference_only` or `rejected` only when that use is known; uncertain use remains `unknown`. `memoryctl --actor codex observe pending --json` provides a read-only, paginated current-task inventory, including in-flight candidates. Missing ordinary dispositions produce a best-effort non-blocking Stop notice and a Doctor warning, not a blanket task-completion gate. Existing stale-adoption, privacy, ledger, denominator and unfinished-write protections remain strict. Business completion is separate from usage-evidence completeness: historical gaps and the existing Shadow acceptance requirements are not cleared or relaxed. Tool observations, agent declarations, human labels, and independent-model labels remain separate in reports.
 
-Hybrid v2, stale-adoption enforcement, and the explicit temporal/risk-metadata gate use a manifest/config-bound seven-day gate. Start it with `memoryctl --actor migration shadow start --benchmark-file <runtime>/benchmarks/private-quality.json`, run that same complete private dataset through the three-pass production quality benchmark with `memoryctl --actor migration retrieval-benchmark --benchmark-file <runtime>/benchmarks/private-quality.json --runs 3 --attest-success` (attestation rejects `--case-id`), and prove the stale-adoption lifecycle with `memoryctl --actor migration shadow canary`. Shadow start pins the private dataset digest and complete required-case-set digest before day one; later evidence from a substituted fixture is rejected. If corpus governance reveals a real shadow failure, never edit or resolve the old evidence in place: after remediation, use `memoryctl --actor migration shadow restart --benchmark-file <same-private-dataset> --supersede-epoch <current-epoch-attestation-sha256>`. Restart appends an immutable child epoch, preserves the full parent chain, and resets the benchmark, canary, real-task denominator, and seven-day clock. The dataset must contain at least five required cases with `required_at <= 5`, including the mandatory automatic-closeout query. `memoryctl --actor migration shadow status` requires seven full days, at least one real Search/Retrieve task after excluding benchmark/canary/synthetic traffic, zero required-case regressions or metadata would-blocks, zero raw-query/path leakage, zero missing task denominators, and no consecutive semantic failures or Worker crash loop. Missing, invalid, and downgraded risk declarations are observed with stable `METADATA_RISK_CLASS_*` reason codes. Only `memoryctl --actor migration shadow cutover --config-backup <new-private-path>` can atomically activate `ranking_version = "hybrid-v2"`, `stale_adoption_enforcement = "enforce"`, and `metadata_enforcement = "enforce"`; a CLI flag or config edit alone cannot bypass the gate. Evidence files contain hashes, controlled metrics, and timestamps only.
+Hybrid v2, stale-adoption enforcement, and the explicit temporal/risk-metadata gate use a manifest/config-bound seven-day gate. Start it with `memoryctl --actor migration shadow start --benchmark-file <runtime>/benchmarks/private-quality.json`, run that same complete private dataset through the three-pass production quality benchmark with `memoryctl --actor migration retrieval-benchmark --benchmark-file <runtime>/benchmarks/private-quality.json --runs 3 --attest-success` (attestation rejects `--case-id`), and prove the stale-adoption lifecycle with `memoryctl --actor migration shadow canary`. Shadow start pins the private dataset digest and complete required-case-set digest before day one; later evidence from a substituted fixture is rejected. If corpus governance reveals a real shadow failure, never edit or resolve the old evidence in place: after remediation, use `memoryctl --actor migration shadow restart --benchmark-file <same-private-dataset> --supersede-epoch <current-epoch-attestation-sha256>`. Restart appends an immutable child epoch, preserves the full parent chain, and resets the benchmark, canary, real-task denominator, and seven-day clock. The dataset must contain at least five required cases with `required_at <= 5`, including the mandatory automatic-closeout query. `memoryctl --actor migration shadow status` requires seven full days, at least one real Search/Retrieve task after excluding benchmark/canary/synthetic traffic, zero required-case regressions or metadata would-blocks, zero raw-query/path leakage, zero missing task denominators, and no consecutive semantic failures or Worker crash loop. Missing, invalid, and downgraded risk declarations are observed with stable `METADATA_RISK_CLASS_*` reason codes. Only `memoryctl --actor migration shadow cutover --config-backup <new-private-path>` can atomically activate `ranking_version = "hybrid-v2"`, `stale_adoption_enforcement = "enforce"`, and `metadata_enforcement = "enforce"`; a CLI flag or config edit alone cannot bypass the gate. Evidence files contain hashes, controlled metrics, and timestamps only. A cutover is bound to its Runtime: before upgrading, roll it back with `memoryctl --actor migration shadow rollback --config-backup <new-private-path>` (the installer refuses to upgrade under an active cutover), then either start a new seven-day period or, when the ranking-core files are byte-identical, re-bind the earlier gate with `retrieval-benchmark ... --attest-carryforward` and `shadow carryforward`; see `docs/architecture.md`.
 
 ## Safe writes and closeout
 
 Write Gateway v2 protects the entire formal Markdown vault. Automatic writers never edit first and add a claim later. The only normal sequence is `read-target` → `prepare` → exact authorization → `apply`. Prepare performs source safety and reconciliation, acquires the target lease, and returns a monotonic fencing token without changing Markdown. Apply verifies the session, actor, scope, Git base, target bytes, proposal hashes, live lease, and fencing token before a conditional file replacement. Closeout rechecks those facts and atomically records the Git-bound receipt, file observation, claim completion, and terminal intent. Runtime 2.1 adds session-scoped, side-effect-free `status`/`list` recovery queries and replays the original receipt for terminal apply/cancel requests.
 
-Root governance files (`AGENTS.md`, `README.md`, and `STRUCTURE.md`) use the same gateway without frontmatter and are writable only by Codex or Claude under the `agent-memory` governance scope. `INDEX.md` is the exception: it is a generated, read-only projection of every governed Markdown document and may change only inside the same closeout/Git transaction as its source change. Direct Gateway or editor writes return `GENERATED_FILE_READ_ONLY`; Doctor requires both missing and broken entries to be zero. Ailu uses `app_id=ailu` and must provide one actual project ID or `global`; global writes are limited to `用户记忆/`, and Ailu cannot write root governance.
+Root governance files (`AGENTS.md`, `README.md`, and `STRUCTURE.md`) use the same gateway without frontmatter and are writable only by an interactive host (Codex, Claude, or Antigravity) under the `agent-memory` governance scope. `INDEX.md` is the exception: it is a generated, read-only projection of every governed Markdown document and may change only inside the same closeout/Git transaction as its source change. Direct Gateway or editor writes return `GENERATED_FILE_READ_ONLY`; Doctor requires both missing and broken entries to be zero.
 
 Every active project, workflow, or decision write declares `risk_class` as
 exactly `ordinary` or `action_sensitive`. A declaration cannot lower the
@@ -232,11 +242,10 @@ similarity never creates a supersession edge.
 
 Status changes also use Write Gateway v2 with `operation=status_transition`.
 Codex and Claude may move `active` to `pending_verification`, `outdated`, or
-`archived`; reactivation requires new verification evidence. Ailu cannot
-perform status transitions. To decode a stable failure without relying on an
+`archived`; reactivation requires new verification evidence. To decode a stable failure without relying on an
 old low-level recipe, run `memoryctl --actor codex explain <reason_code> --json`.
 
-For an existing manual or Obsidian edit, either re-read and prepare a new proposal against the current bytes, or have Codex/Claude explicitly adopt the exact dirty bytes with `adopt_external: true` and a user-bound confirmation. Adoption still runs safety, reconciliation, lease/fence checks, CAS, Git, and closeout; it is not a direct-edit bypass. Ailu does not automatically adopt external edits. See [Write Gateway v2](./docs/write-gateway-v2.md).
+For an existing manual or Obsidian edit, either re-read and prepare a new proposal against the current bytes, or have a host explicitly adopt the exact dirty bytes with `adopt_external: true` and a user-bound confirmation. Adoption still runs safety, reconciliation, lease/fence checks, CAS, Git, and closeout; it is not a direct-edit bypass. See [Write Gateway v2](./docs/write-gateway-v2.md).
 
 This is designed as a strong accidental-misuse boundary for local agents. It is not a security boundary against malicious software that already controls the local user account.
 
@@ -300,7 +309,7 @@ An upgrade that does not preserve an already verified identical bundle remains i
 
 ## Project status
 
-Agent Memory Vault is actively maintained. For every pull request and push to `main`, GitHub Actions runs the isolated Python tests, which cover the shared logic and the cross-platform static checks, on Ubuntu and macOS, and parses the PowerShell adapters on Windows. Native Windows behavior is still revalidated on a local Windows 10/11 host when required. The public template is intentionally free of personal memory and generated state.
+Mote is actively maintained. For every pull request and push to `main`, GitHub Actions runs the isolated Python tests, which cover the shared logic and the cross-platform static checks, on Ubuntu and macOS, and parses the PowerShell adapters on Windows. Native Windows behavior is still revalidated on a local Windows 10/11 host when required. The public template is intentionally free of personal memory and generated state.
 
 Created and primarily maintained by [Yichen (@mcncarl)](https://github.com/mcncarl).
 

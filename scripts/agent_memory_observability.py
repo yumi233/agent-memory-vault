@@ -14,7 +14,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from agent_memory_env import RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
+import agent_memory_hosts as agent_hosts
+from agent_memory_env import RuntimeStateBusyError, RuntimeTransitionError, assert_runtime_ready, env_value, expand_path
 from agent_memory_state import (
     OBSERVABILITY_SCHEMA_VERSION,
     OBSERVABILITY_ACTOR_VALUES,
@@ -108,10 +109,7 @@ def current_raw_task_id(actor: str) -> str:
     explicit = os.environ.get("AGENT_MEMORY_TASK_ID", "").strip()
     if explicit:
         return explicit
-    keys = {
-        "codex": ("AGENT_MEMORY_SESSION_ID", "CODEX_THREAD_ID"),
-        "claude": ("AGENT_MEMORY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"),
-    }.get(actor, ("AGENT_MEMORY_SESSION_ID",))
+    keys = agent_hosts.session_env_keys(actor)
     for key in keys:
         value = os.environ.get(key, "").strip()
         if value:
@@ -202,8 +200,17 @@ def assert_schema_ready(conn: sqlite3.Connection) -> None:
         raise sqlite3.OperationalError("STATE_SCHEMA_MIGRATION_REQUIRED")
 
 
-def connect(*, timeout: float = 0.1, read_only: bool = False) -> sqlite3.Connection:
-    assert_runtime_ready("observe")
+def connect(
+    *,
+    timeout: float = 0.1,
+    read_only: bool = False,
+    side_effect_free_state: bool = False,
+    ready_command: str = "observe",
+) -> sqlite3.Connection:
+    if side_effect_free_state:
+        assert_runtime_ready(ready_command, side_effect_free_state=True)
+    else:
+        assert_runtime_ready(ready_command)
     pragmas = ("PRAGMA busy_timeout=100",) if read_only else (
         "PRAGMA journal_mode=WAL",
         "PRAGMA busy_timeout=100",
@@ -213,6 +220,7 @@ def connect(*, timeout: float = 0.1, read_only: bool = False) -> sqlite3.Connect
         timeout=timeout,
         create=False,
         read_only=read_only,
+        side_effect_free=side_effect_free_state,
         pragmas=pragmas,
         row_factory=sqlite3.Row,
     )
@@ -819,6 +827,7 @@ def record_declared_event(
     confidence: str = "",
     labeler_ref: str = "",
     task_class: str = "",
+    ready_command: str = "observe",
 ) -> str:
     if source == "tool_observed":
         raise ValueError("tool_observed_cannot_be_declared")
@@ -828,7 +837,7 @@ def record_declared_event(
         raise RuntimeError("observability_disabled")
     if not STATE_DB.is_file():
         raise RuntimeError("observability_not_initialized")
-    with connect(timeout=1.0) as conn:
+    with connect(timeout=1.0, ready_command=ready_command) as conn:
         assert_schema_ready(conn)
         _mark_enabled(conn)
         if source in {"human_declared", "independent_model"}:
@@ -1185,24 +1194,417 @@ def _parse_since(value: str, days: int) -> str:
     return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, days))).replace(microsecond=0).isoformat()
 
 
-def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -> dict[str, Any]:
+def _details_pagination(limit: int, offset: int) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise ValueError("observability_details_limit_invalid")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("observability_details_offset_invalid")
+
+
+def _diagnostic_timestamp(value: object, *, allow_empty: bool = False) -> str:
+    raw = str(value or "")
+    if not raw and allow_empty:
+        return ""
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc).replace(microsecond=0).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("observability_details_ledger_invalid") from None
+
+
+def _diagnostic_versions(row: Any) -> list[dict[str, Any]]:
+    raw = json.loads(str(_row_value(row, "memory_versions_json", "[]") or "[]"))
+    if not isinstance(raw, list):
+        raise ValueError("observability_details_ledger_invalid")
+    return _normalized_memory_versions(raw)
+
+
+def _validate_diagnostic_rows(rows: Iterable[Any]) -> None:
+    """Fail closed before projecting a potentially corrupt ledger into details.
+
+    Only controlled identities, enums, exact hashes, and ISO timestamps may
+    reach this private diagnostic surface.  Errors intentionally do not echo
+    an offending value (which could itself contain private source text).
+    """
+
+    try:
+        for row in rows:
+            if _validate_actor(_row_value(row, "actor")) != _row_value(row, "actor"):
+                raise ValueError("observability_details_ledger_invalid")
+            if _sha256_value(_row_value(row, "task_id"), field="task_id", allow_empty=False) != _row_value(row, "task_id"):
+                raise ValueError("observability_details_ledger_invalid")
+            event_type = str(_row_value(row, "event_type"))
+            _validate_event(
+                event_type, str(_row_value(row, "source")), str(_row_value(row, "value")), "", ""
+            )
+            raw_ids = json.loads(str(_row_value(row, "memory_ids_json", "[]") or "[]"))
+            if not isinstance(raw_ids, list) or any(not isinstance(item, str) for item in raw_ids):
+                raise ValueError("observability_details_ledger_invalid")
+            _normalized_memory_ids(raw_ids)
+            _diagnostic_versions(row)
+            _sha256_value(_row_value(row, "content_sha256"), field="content_sha256")
+            _sha256_value(_row_value(row, "labeler_ref_sha256"), field="labeler_ref_sha256")
+            if str(_row_value(row, "task_class")) not in TASK_CLASSES:
+                raise ValueError("observability_details_ledger_invalid")
+            if int(_row_value(row, "id", 0)) <= 0:
+                raise ValueError("observability_details_ledger_invalid")
+            _diagnostic_timestamp(_row_value(row, "created_at"))
+    except (TypeError, ValueError, OverflowError, KeyError, json.JSONDecodeError):
+        raise ValueError("observability_details_ledger_invalid") from None
+
+
+def _details_page(items: list[dict[str, Any]], limit: int, offset: int) -> dict[str, Any]:
+    page = items[offset:offset + limit]
+    return {
+        "total": len(items),
+        "offset": offset,
+        "limit": limit,
+        "returned": len(page),
+        "has_more": offset + len(page) < len(items),
+        "rows": page,
+    }
+
+
+def _build_disposition_details(
+    rows: Sequence[Any],
+    *,
+    requested_since: str,
+    effective_since: str,
+    disposition_enabled_at: str,
+    disposition_since: str,
+    returned_without_disposition: set[tuple[str, str, str]],
+    opened_without_disposition: set[tuple[str, str, str]],
+    adopted_stale_without_verification: set[tuple[str, str, str, str]],
+    details_limit: int,
+    details_offset: int,
+) -> dict[str, Any]:
+    """Project only the exact canonical aggregate sets, never a second reducer."""
+
+    gaps = returned_without_disposition | opened_without_disposition
+    gap_events: dict[tuple[str, str, str], list[Any]] = {key: [] for key in gaps}
+    version_events: dict[tuple[str, str, str, str], list[Any]] = {
+        key: [] for key in adopted_stale_without_verification
+    }
+    latest_completions: dict[tuple[str, str], Any] = {}
+    opened_hashes: dict[tuple[str, str, str], set[str]] = {}
+    for row in rows:
+        actor, task_id = str(row["actor"]), str(row["task_id"])
+        task = (actor, task_id)
+        event_type = canonical_event_type(row["event_type"])
+        source = str(row["source"])
+        versions = _diagnostic_versions(row)
+        if event_type == "source_opened" and source == "tool_observed":
+            for item in versions:
+                content_hash = str(item["content_sha256"])
+                if content_hash:
+                    opened_hashes.setdefault((actor, task_id, str(item["memory_id"])), set()).add(content_hash)
+        for item in versions:
+            key = (actor, task_id, str(item["memory_id"]), str(item["content_sha256"]))
+            if key in version_events:
+                version_events[key].append(row)
+        if not disposition_since or str(row["created_at"] or "") < disposition_since:
+            continue
+        if event_type == "task_completed" and source == "tool_observed" and str(row["value"]) == "success":
+            latest_completions[task] = row
+        if event_type in {"search_completed", "source_opened"} and source == "tool_observed":
+            ids = set(_normalized_memory_ids(json.loads(str(row["memory_ids_json"] or "[]"))))
+            ids.update(str(item["memory_id"]) for item in versions)
+            for memory_id in ids:
+                key = (actor, task_id, memory_id)
+                if key in gap_events:
+                    gap_events[key].append(row)
+
+    missing_rows: list[dict[str, Any]] = []
+    for key in sorted(gaps):
+        events = gap_events[key]
+        returned_events = [row for row in events if canonical_event_type(row["event_type"]) == "search_completed"]
+        opened_events = [row for row in events if canonical_event_type(row["event_type"]) == "source_opened"]
+        in_returned, in_opened = key in returned_without_disposition, key in opened_without_disposition
+        missing_rows.append({
+            "actor": key[0],
+            "task_hash": key[1],
+            "memory_id": key[2],
+            "disposition_gap": "returned_and_opened" if in_returned and in_opened else "returned" if in_returned else "opened",
+            "opened_content_sha256s": sorted(opened_hashes.get(key, set())),
+            "first_candidate_at": _diagnostic_timestamp(events[0]["created_at"]),
+            "last_candidate_at": _diagnostic_timestamp(events[-1]["created_at"]),
+            "last_returned_at": _diagnostic_timestamp(returned_events[-1]["created_at"]) if returned_events else "",
+            "last_opened_at": _diagnostic_timestamp(opened_events[-1]["created_at"]) if opened_events else "",
+            "last_successful_completion_at": _diagnostic_timestamp(latest_completions[key[:2]]["created_at"]),
+            "candidate_event_count": len(events),
+            "returned_event_count": len(returned_events),
+            "opened_event_count": len(opened_events),
+            "opened_content_version_count": len(opened_hashes.get(key, set())),
+        })
+
+    stale_rows: list[dict[str, Any]] = []
+    for key in sorted(adopted_stale_without_verification):
+        events = version_events[key]
+        opened_events = [row for row in events if canonical_event_type(row["event_type"]) == "source_opened" and str(row["source"]) == "tool_observed"]
+        adoption_events = [row for row in events if canonical_event_type(row["event_type"]) == "adoption_declared"]
+        verification_events = [row for row in events if canonical_event_type(row["event_type"]) == "live_verified"]
+        last_adoption = adoption_events[-1]
+        last_verification = verification_events[-1] if verification_events else None
+        evidence_refs: list[dict[str, str]] = []
+        if last_verification is not None:
+            # The ledger row reference is a diagnostic digest, not an
+            # external-evidence claim.  A labeler digest, when present, proves
+            # only which opaque reference the authoritative last event used.
+            evidence_refs.append({
+                "type": "ledger_event_sha256",
+                "sha256": _purpose_hash("diagnostic-ledger-event-v1", "\0".join([*key, str(last_verification["id"])])),
+            })
+            labeler_hash = str(last_verification["labeler_ref_sha256"] or "")
+            if labeler_hash:
+                evidence_refs.append({"type": "labeler_ref_sha256", "sha256": labeler_hash})
+        stale_rows.append({
+            "actor": key[0],
+            "task_hash": key[1],
+            "memory_id": key[2],
+            "disposition_gap": "stale_adopted_without_live_verification",
+            "last_adopted_content_sha256": key[3],
+            "opened_content_sha256s": sorted(opened_hashes.get(key[:3], set())),
+            "last_opened_at": _diagnostic_timestamp(opened_events[-1]["created_at"]) if opened_events else "",
+            "last_adopted_at": _diagnostic_timestamp(last_adoption["created_at"]),
+            "last_verification_at": _diagnostic_timestamp(last_verification["created_at"]) if last_verification is not None else "",
+            "last_verification_content_sha256": key[3] if last_verification is not None else "",
+            "last_verification_value": str(last_verification["value"]) if last_verification is not None else "",
+            "last_verification_source": str(last_verification["source"]) if last_verification is not None else "",
+            "verification_evidence_refs": evidence_refs,
+            "opened_event_count": len(opened_events),
+            "adoption_event_count": len(adoption_events),
+            "verification_event_count": len(verification_events),
+        })
+    return {
+        "ok": True,
+        "mutation": "none",
+        "contains_private_content": False,
+        "requested_since": requested_since,
+        "effective_since": effective_since,
+        "disposition_tracking_enabled_at": disposition_enabled_at,
+        "disposition_since": disposition_since,
+        "counts": {
+            "returned_without_disposition": len(returned_without_disposition),
+            "opened_without_disposition": len(opened_without_disposition),
+            "tasks_with_missing_disposition": len({key[:2] for key in gaps}),
+            "adopted_stale_without_live_verification": len(adopted_stale_without_verification),
+        },
+        "missing_disposition": _details_page(missing_rows, details_limit, details_offset),
+        "stale_adopted_without_live_verification": _details_page(stale_rows, details_limit, details_offset),
+    }
+
+
+def build_disposition_details(
+    conn: sqlite3.Connection,
+    *,
+    since: str = "",
+    days: int = 7,
+    details_limit: int = 100,
+    details_offset: int = 0,
+) -> dict[str, Any]:
+    """Read-only projection for the sanctioned source installer preflight.
+
+    The caller owns opening an already-initialized, read-only connection.  This
+    pure report helper does not initialize schema, assert/bypass Runtime
+    readiness, access configured paths, or mutate installation state.  Normal
+    installed observation commands still use their existing Runtime gate.
+    """
+
+    _details_pagination(details_limit, details_offset)
+    try:
+        report = build_report(
+            conn, since=since, days=days, include_disposition_details=True,
+            details_limit=details_limit, details_offset=details_offset,
+        )
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        raise ValueError("observability_details_ledger_invalid") from None
+    return report["disposition_details"]
+
+
+def build_task_pending(
+    conn: sqlite3.Connection,
+    actor: str,
+    task_id: str,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Read the current task's unresolved candidates, including in-flight work.
+
+    Unlike the historical completion report, this inventory does not require a
+    successful Stop event.  It never creates a denominator, infers a use label,
+    reads source text, or calls a migration.  The caller supplies an existing
+    connection; ordinary installed callers use the guarded read-only wrapper.
+    """
+
+    actor = _validate_actor(actor)
+    task_id = _sha256_value(task_id, field="task_id", allow_empty=False)
+    _details_pagination(limit, offset)
     assert_schema_ready(conn)
-    requested_since = _parse_since(since, days)
-    started_row = conn.execute("SELECT value FROM meta WHERE key='observability_enabled_at'").fetchone()
-    enabled_at = str(started_row[0]) if started_row else ""
-    effective_since = max(requested_since, enabled_at) if enabled_at else requested_since
     rows = conn.execute(
         """
         SELECT id, actor, task_id, event_type, source, value, task_class,
                memory_ids_json, memory_versions_json, content_sha256,
+               labeler_ref_sha256, created_at
+        FROM memory_use_events
+        WHERE actor=? AND task_id=?
+        ORDER BY id
+        """,
+        (actor, task_id),
+    ).fetchall()
+    _validate_diagnostic_rows(rows)
+    candidates: dict[str, dict[str, Any]] = {}
+    dispositions: dict[str, dict[str, Any]] = {}
+    latest_completion = 0
+    for row in rows:
+        event_type = canonical_event_type(row["event_type"])
+        source, value, event_id = str(row["source"]), str(row["value"]), int(row["id"])
+        versions = _diagnostic_versions(row)
+        ids = set(_normalized_memory_ids(json.loads(str(row["memory_ids_json"] or "[]"))))
+        ids.update(str(item["memory_id"]) for item in versions)
+        if event_type in {"search_completed", "source_opened"} and source == "tool_observed":
+            for memory_id in ids:
+                item = candidates.setdefault(memory_id, {
+                    "memory_id": memory_id,
+                    "returned": False,
+                    "opened": False,
+                    "latest_candidate_event_id": 0,
+                    "opened_content_sha256s": set(),
+                })
+                item["latest_candidate_event_id"] = event_id
+                item["returned" if event_type == "search_completed" else "opened"] = True
+                if event_type == "source_opened":
+                    item["opened_content_sha256s"].update(
+                        str(version["content_sha256"])
+                        for version in versions
+                        if str(version["memory_id"]) == memory_id and version["content_sha256"]
+                    )
+        elif event_type == "adoption_declared":
+            for memory_id in ids:
+                dispositions[memory_id] = {"value": value, "event_id": event_id, "source": source}
+        elif event_type == "task_completed" and source == "tool_observed" and value == "success":
+            latest_completion = event_id
+
+    pending: list[dict[str, Any]] = []
+    for memory_id, item in sorted(candidates.items()):
+        disposition = dispositions.get(memory_id)
+        current = bool(disposition and disposition["event_id"] >= item["latest_candidate_event_id"])
+        if current and disposition["value"] in {"adopted", "reference_only", "rejected"}:
+            continue
+        pending.append({
+            **item,
+            "opened_content_sha256s": sorted(item["opened_content_sha256s"]),
+            "disposition_state": "unknown" if current and disposition["value"] == "unknown" else "missing",
+            "latest_disposition": disposition,
+        })
+    page = _details_page(pending, limit, offset)
+    # Completion events, pagination and repeated reads do not change this
+    # key. A fresh candidate cycle or changed unresolved set does. It is only
+    # a soft-reminder deduplication key, never a proof of disposition coverage.
+    fingerprint = _purpose_hash(
+        "pending-candidates-v1",
+        json.dumps([actor, task_id, [
+            [item["memory_id"], item["latest_candidate_event_id"]] for item in pending
+        ]], separators=(",", ":")),
+    ) if pending else ""
+    return {
+        "ok": True,
+        "available": True,
+        "actor": actor,
+        "task_id": task_id,
+        "mutation": "none",
+        "contains_private_content": False,
+        "total": page.pop("total"),
+        "items": page.pop("rows"),
+        "page": page,
+        "candidate_fingerprint": fingerprint,
+        "latest_candidate_event_id": max((item["latest_candidate_event_id"] for item in candidates.values()), default=0),
+        "latest_successful_completion_event_id": latest_completion,
+        "interpretation": {
+            "unknown": "explicit uncertainty; not an inferred rejection or completed use declaration",
+            "opened_content_sha256s": "objectively opened versions in this task; not a claim of current content or adoption",
+            "completion": "pending usage evidence does not itself block task completion",
+        },
+    }
+
+
+def task_pending_dispositions(
+    actor: str,
+    raw_task_id: str,
+    *,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Guarded, non-mutating inventory; unavailable must not look like zero."""
+
+    actor = _validate_actor(actor)
+    _details_pagination(limit, offset)
+    raw_task_id = str(raw_task_id or "").strip()
+    identity_available = bool(raw_task_id and not raw_task_id.startswith("memoryctl-invocation-"))
+    task_id = task_ref(raw_task_id, actor) if identity_available else ""
+    unavailable: dict[str, Any] = {
+        "ok": False, "available": False, "actor": actor, "task_id": task_id,
+        "mutation": "none", "contains_private_content": False,
+        "total": None, "items": [],
+        "page": {"limit": limit, "offset": offset, "returned": 0, "has_more": None},
+        "candidate_fingerprint": "", "latest_candidate_event_id": None,
+        "latest_successful_completion_event_id": None,
+    }
+    if not identity_available:
+        return {**unavailable, "reason_code": "CURRENT_TASK_ID_UNAVAILABLE"}
+    if not observability_enabled():
+        return {**unavailable, "reason_code": "OBSERVABILITY_DISABLED"}
+    if not STATE_DB.is_file():
+        return {**unavailable, "reason_code": "OBSERVABILITY_LEDGER_UNAVAILABLE"}
+    try:
+        with connect(timeout=1.0, read_only=True, side_effect_free_state=True) as conn:
+            return build_task_pending(conn, actor, task_id, limit=limit, offset=offset)
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+        # Never reflect an exception from potentially corrupt private state.
+        return {**unavailable, "reason_code": "OBSERVABILITY_LEDGER_UNAVAILABLE"}
+
+
+def build_report(
+    conn: sqlite3.Connection,
+    *,
+    since: str = "",
+    days: int = 30,
+    include_disposition_details: bool = False,
+    details_limit: int = 100,
+    details_offset: int = 0,
+) -> dict[str, Any]:
+    assert_schema_ready(conn)
+    if include_disposition_details:
+        _details_pagination(details_limit, details_offset)
+    try:
+        requested_since = _parse_since(since, days)
+    except (TypeError, ValueError, OverflowError):
+        if include_disposition_details:
+            raise ValueError("observability_details_since_invalid") from None
+        raise
+    started_row = conn.execute("SELECT value FROM meta WHERE key='observability_enabled_at'").fetchone()
+    enabled_at = str(started_row[0]) if started_row else ""
+    if include_disposition_details:
+        # Validation must not change the default report's cutoff representation.
+        _diagnostic_timestamp(enabled_at, allow_empty=True)
+    effective_since = max(requested_since, enabled_at) if enabled_at else requested_since
+    detail_columns = ", labeler_ref_sha256" if include_disposition_details else ""
+    rows = conn.execute(
+        f"""
+        SELECT id, actor, task_id, event_type, source, value, task_class,
+               memory_ids_json, memory_versions_json, content_sha256,
                required_live_verification_count, requires_live_verification,
-               created_at
+               created_at{detail_columns}
         FROM memory_use_events
         WHERE created_at>=?
         ORDER BY id
         """,
         (effective_since,),
     ).fetchall()
+    if include_disposition_details:
+        _validate_diagnostic_rows(rows)
     linkage_seen_tasks = {
         (str(row[0]), str(row[1]))
         for row in conn.execute(
@@ -1467,6 +1869,8 @@ def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -
     disposition_marker_row = conn.execute(
         "SELECT value FROM meta WHERE key='disposition_tracking_enabled_at'"
     ).fetchone()
+    if include_disposition_details and disposition_marker_row:
+        _diagnostic_timestamp(disposition_marker_row[0], allow_empty=True)
     disposition_enabled_at = (
         _parse_since(str(disposition_marker_row[0]), days)
         if disposition_marker_row and str(disposition_marker_row[0] or "")
@@ -1506,7 +1910,7 @@ def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -
             if str(row["created_at"] or "") < disposition_since:
                 continue
             actor = str(row["actor"] or "")
-            if actor not in {"codex", "claude"}:
+            if actor not in agent_hosts.AGENT_HOST_SET:
                 continue
             task_id = str(row["task_id"] or "")
             task = (actor, task_id)
@@ -1608,6 +2012,8 @@ def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -
     worker_counts: dict[str, int] = {}
     for row in shadow_rows:
         status = str(row["worker_status"] or "not_used")
+        if include_disposition_details and status not in WORKER_STATUSES:
+            raise ValueError("observability_details_ledger_invalid")
         worker_counts[status] = worker_counts.get(status, 0) + 1
     invalid_source_rows = sum(
         1
@@ -1627,7 +2033,7 @@ def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -
         or str(row["sources"] or "") not in SEARCH_LOG_CANONICAL_SOURCES
         or str(row["search_status"] or "") not in SEARCH_LOG_STATUS_VALUES
     )
-    return {
+    report = {
         "enabled": observability_enabled(),
         "requested_since": requested_since,
         "enabled_at": enabled_at,
@@ -1722,14 +2128,31 @@ def build_report(conn: sqlite3.Connection, *, since: str = "", days: int = 30) -
             "sources_combined": False,
         },
     }
+    if include_disposition_details:
+        report["disposition_details"] = _build_disposition_details(
+            rows,
+            requested_since=requested_since,
+            effective_since=effective_since,
+            disposition_enabled_at=disposition_enabled_at,
+            disposition_since=disposition_since,
+            returned_without_disposition=returned_without_disposition,
+            opened_without_disposition=opened_without_disposition,
+            adopted_stale_without_verification=adopted_stale_without_verification,
+            details_limit=details_limit,
+            details_offset=details_offset,
+        )
+    return report
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Privacy-preserving Agent Memory task observability.")
-    parser.add_argument("--actor", choices=("codex", "claude", "human", "migration", "test"), default=os.environ.get("MEMORY_ACTOR", "codex"))
+    parser.add_argument("--actor", choices=(*agent_hosts.AGENT_HOSTS, *agent_hosts.MAINTENANCE_ACTORS), default=os.environ.get("MEMORY_ACTOR", "codex"))
     parser.add_argument("--json", action="store_true")
     subparsers = parser.add_subparsers(dest="action", required=True)
     subparsers.add_parser("current")
+    pending_parser = subparsers.add_parser("pending", allow_abbrev=False)
+    pending_parser.add_argument("--limit", type=int, default=100)
+    pending_parser.add_argument("--offset", type=int, default=0)
 
     self_parser = subparsers.add_parser("self")
     self_parser.add_argument("--applicability", choices=("yes", "no", "uncertain"), required=True)
@@ -1763,7 +2186,7 @@ def parse_args() -> argparse.Namespace:
 
     label_parser = subparsers.add_parser("label")
     label_parser.add_argument("--task-hash", required=True)
-    label_parser.add_argument("--subject-actor", choices=("codex", "claude", "test"), required=True)
+    label_parser.add_argument("--subject-actor", choices=(*agent_hosts.AGENT_HOSTS, "test"), required=True)
     label_parser.add_argument(
         "--kind",
         choices=("applicability", "adoption", "verify", "outcome"),
@@ -1791,6 +2214,9 @@ def parse_args() -> argparse.Namespace:
     report_parser = subparsers.add_parser("report")
     report_parser.add_argument("--since", default="")
     report_parser.add_argument("--days", type=int, default=30)
+    report_parser.add_argument("--include-disposition-details", action="store_true")
+    report_parser.add_argument("--details-limit", type=int, default=100)
+    report_parser.add_argument("--details-offset", type=int, default=0)
     return parser.parse_args()
 
 
@@ -1842,21 +2268,41 @@ def _versions_from_cli(args: argparse.Namespace, memory_ids: Sequence[str]) -> l
 def main() -> int:
     args = parse_args()
     try:
-        assert_runtime_ready("observe")
+        if args.action == "pending":
+            assert_runtime_ready("observe", side_effect_free_state=True)
+        elif (
+            args.action == "label"
+            and args.actor == "human"
+            and getattr(args, "labeler_kind", "") == "human"
+        ):
+            assert_runtime_ready("observe-human-label")
+        else:
+            assert_runtime_ready("observe")
     except RuntimeTransitionError as exc:
         if args.json:
-            print(json.dumps({"ok": False, "reason_code": "RUNTIME_TRANSITION_INCOMPLETE"}))
+            if isinstance(exc, RuntimeStateBusyError):
+                print(json.dumps({"ok": False, "reason_code": "STATE_SNAPSHOT_BUSY", "retryable": True}))
+            else:
+                print(json.dumps({"ok": False, "reason_code": "RUNTIME_TRANSITION_INCOMPLETE"}))
         else:
             print(str(exc), file=sys.stderr)
         return 2
     try:
         if args.action == "current":
             payload: dict[str, Any] = _current_payload(args.actor)
+        elif args.action == "pending":
+            payload = task_pending_dispositions(
+                args.actor, current_raw_task_id(args.actor), limit=args.limit, offset=args.offset,
+            )
         elif args.action == "report":
             if not STATE_DB.is_file():
                 raise RuntimeError("observability_not_initialized")
             with connect(timeout=1.0, read_only=True) as conn:
-                payload = build_report(conn, since=args.since, days=args.days)
+                payload = build_report(
+                    conn, since=args.since, days=args.days,
+                    include_disposition_details=args.include_disposition_details,
+                    details_limit=args.details_limit, details_offset=args.details_offset,
+                )
         else:
             if args.action == "label":
                 if args.actor not in {"human", "migration"}:
@@ -1879,7 +2325,7 @@ def main() -> int:
                 task_class = args.task_class
                 labeler_ref = args.labeler_ref
             else:
-                if args.actor not in {"codex", "claude", "test"}:
+                if args.actor not in {*agent_hosts.AGENT_HOSTS, "test"}:
                     raise ValueError("task_self_event_requires_agent_actor")
                 task_id = current_task_ref(args.actor)
                 if not task_id:
@@ -1902,6 +2348,11 @@ def main() -> int:
                     event_type, value, memory_ids = "task_completed", args.value, ()
                     task_class = ""
             memory_versions = _versions_from_cli(args, memory_ids)
+            is_human_label = bool(
+                args.action == "label"
+                and args.actor == "human"
+                and getattr(args, "labeler_kind", "") == "human"
+            )
             event_id = record_declared_event(
                 actor=actor,
                 task_id=task_id,
@@ -1914,6 +2365,7 @@ def main() -> int:
                 confidence=args.confidence,
                 labeler_ref=labeler_ref,
                 task_class=task_class,
+                ready_command="observe-human-label" if is_human_label else "observe",
             )
             payload = {"ok": True, "event_id": event_id, "event_type": event_type, "source": source}
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
@@ -1937,7 +2389,7 @@ def main() -> int:
     else:
         for key, value in payload.items():
             print(f"{key}={json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value}")
-    return 0
+    return 0 if payload.get("ok", True) else 2
 
 
 if __name__ == "__main__":

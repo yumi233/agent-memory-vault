@@ -23,6 +23,8 @@
 
 它会先查 SQLite/FTS；启用语义索引时，也可以并行查 Zvec。Zvec 命中只能当作候选线索，最终回答前必须回读 Markdown 原文。
 
+`用户记忆/` 下的文档（偏好、画像、本机资料位置）默认不出现在 search 和 query 结果里，需要时按路径直接读；确实要搜它们时加 `--track user` 或 `--include-user-memory`。结果也会丢掉得分不到本次第一名一半的候选，要完整列表时加 `--no-relevance-floor`。
+
 长文件先用 `retrieve --view outline --file <相对路径>` 查看当前标题树，再用
 `retrieve --view section --section-id <id> --expected-sha256 <outline-sha>` 有界读取目标章节；
 出现 `STALE_OUTLINE` 必须重新取大纲。不要因为“当前有效摘要”标题存在就默认整节很短。
@@ -38,7 +40,20 @@
 `archived` 只有显式 `--include-inactive` 才作为历史参考出现。`--no-zvec` 只是兼容别名，
 新调用使用 `--semantic-mode auto|off|required`。
 
-每个回读候选必须按同一内容版本声明为 `adopted`、`reference_only` 或 `rejected`。采用
+搜索和回读由工具自动记录，不代表实际采用。Agent 应在真正采用时，按同一内容版本声明
+`adopted`；明确仅参考或未采用时可声明 `reference_only` 或 `rejected`。不知道历史用途就
+保留 `unknown`，不能为消除提醒猜填。需要查本任务尚未说明用途的候选时，运行：
+
+```bash
+<runtime>/.venv/bin/python -I -S <runtime>/scripts/memoryctl \
+  --actor codex observe pending --limit 100 --offset 0 --json
+```
+
+这是当前宿主任务的只读清单，包含尚未结束的轮次；按 `page.has_more` 分页，不重新搜索
+来制造候选。普通用途漏记只作提醒，不阻止正常任务结束；Stop 的提醒是尽力投递，宿主
+不一定把成功退出时的提示展示给 Agent，因此实际采用仍应在工作中及时声明。
+业务已结束不等于用途证据完整；Doctor 保留缺口计数并给出警告，既有 Shadow 验收对
+用途证据的要求不因此放宽，旧记录也不会被自动补齐。采用
 过期、逾期或冲突内容时，还必须先对相同 content hash 记录 `live_verified=yes`；否则在
 影子期只记录违规，正式门禁启用后 Stop 会阻断。声明只写哈希和受控枚举，不写查询或正文。
 
@@ -47,7 +62,7 @@
 ## 写入规则
 
 所有正式 Markdown 都由 Write Gateway v2（写入网关 v2）保护。`codex`、`claude`、
-`ailu` 是唯一自动写入 actor，未知 actor 统一拒绝。不要先直接编辑文件、再补 claim；
+`antigravity` 是唯一自动写入 actor，未知 actor 统一拒绝。不要先直接编辑文件、再补 claim；
 claim 只是当前 intent（写入意图）的
 审计投影，不授予写权限。
 
@@ -59,23 +74,23 @@ claim 只是当前 intent（写入意图）的
    安全检查、对账并获取 path lease（路径租约）与单调递增的 `fencing_token`，不改 Markdown。
 4. 只对 `ADD` / `UPDATE` 继续。`NOOP` 不写；`MERGE_REQUIRED` / `ASK_USER` 必须停下确认。
 5. `write apply` 必须重传同一个 proposal id、目标、最终正文、raw/canonical hash、
-   `fencing_token` 和对这版提案的精确授权引用。Ailu 必须绑定用户确认；Codex/Claude
+   `fencing_token` 和对这版提案的精确授权引用。宿主
    可以绑定当前用户任务授权。不能复用另一版提案的确认。
 6. apply 通过文件 CAS（比较后交换）写入；随后 closeout 再次验证租约、fence、文件 hash
    与 Git blob，并在一个数据库事务里写 receipt、file observation、完成 claim 和 intent。
 
 请求和响应都必须是 `schema_version: 2`。JSON 只从 stdin 传入；会话只使用宿主自己的
 `AGENT_MEMORY_SESSION_ID`（Codex 可由 `CODEX_THREAD_ID` 提供，Claude 由 SessionStart Hook
-写入）。基本命令形态：
+写入，Antigravity 由 `ANTIGRAVITY_CONVERSATION_ID` 提供）。基本命令形态：
 
 ```bash
 <runtime>/.venv/bin/python -I -S <runtime>/scripts/memoryctl \
-  --actor <codex|claude|ailu> write read-target --json <<'JSON'
+  --actor <codex|claude|antigravity> write read-target --json <<'JSON'
 {"schema_version":2,"target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project"}
 JSON
 
 <runtime>/.venv/bin/python -I -S <runtime>/scripts/memoryctl \
-  --actor <codex|claude|ailu> write prepare --json <<'JSON'
+  --actor <codex|claude|antigravity> write prepare --json <<'JSON'
 {"schema_version":2,"summary":"bounded summary","proposal_markdown":"<完整最终 Markdown>","target_relative_path":"项目/example.md","app_id":"example-app","project_id":"example-project","read_token":"<read-target token>","source_class":"user_direct","knowledge_kind":"fact","asserted_by":"user","evidence_ref":"task:message-reference"}
 JSON
 ```
@@ -85,16 +100,15 @@ JSON
 过期或较小的 fence 即使晚到也必须被拒绝，同一路径不能同时存在两个 live lease。
 
 根治理文件 `AGENTS.md`、`README.md`、`STRUCTURE.md` 也走相同网关，但允许无
-frontmatter；只允许 `codex` / `claude` 使用 `app_id=agent-memory`、
+frontmatter；只允许 `codex` / `claude` / `antigravity` 使用 `app_id=agent-memory`、
 `project_id=agent-memory-vault` 写入。`INDEX.md` 是机器生成的只读投影，只能由 closeout
 在源文件的同一个 Git 事务里刷新；普通 Gateway 或编辑器写入必须返回
-`GENERATED_FILE_READ_ONLY`。Ailu 的 `app_id` 固定为 `ailu`，`project_id` 必填，只能是一个
-实际项目 ID 或 `global`；`global` 只允许写 `用户记忆/`，Ailu 不得写根治理文件。
+`GENERATED_FILE_READ_ONLY`。
 
 Obsidian 或人工已在网关外修改文件时，不得覆盖。可重新 read-target 后对当前版本准备新
-提案；也可由 Codex/Claude 在明确用户授权下用 `prepare` 的 `adopt_external: true` 收养
+提案；也可由宿主在明确用户授权下用 `prepare` 的 `adopt_external: true` 收养
 “当前文件的精确字节”。收养要求文件确实偏离 Git HEAD、提案与当前文件完全一致，并仍然
-经过 safety、对账、租约、fence、CAS 和 closeout。Ailu 不自动收养外部编辑。
+经过 safety、对账、租约、fence、CAS 和 closeout，不会自动收养外部编辑。
 
 如果返回 `TARGET_WRITE_RECOVERY_REQUIRED`，目标旁可能保留含完整正文的隐藏恢复 sidecar；
 保留现场并人工核对，不能自动删除、提交或盲目重试。任何 unresolved closeout incident、

@@ -47,94 +47,6 @@ def routed_target(command: list[object]) -> str:
 
 
 class MemoryctlInterpreterTests(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "Ailu descriptor snapshots are POSIX-only")
-    def test_ailu_valid_descriptor_snapshot_uses_canonical_runtime(self) -> None:
-        module = load_memoryctl()
-        script = SCRIPTS_ROOT / "memoryctl"
-        digest = hashlib.sha256(script.read_bytes()).hexdigest()
-        descriptor = os.open(script, os.O_RDONLY)
-        try:
-            descriptor_path = f"/dev/fd/{descriptor}"
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "AGENT_MEMORY_AILU_RUNTIME_ROOT": str(REPO_ROOT),
-                    "AGENT_MEMORY_AILU_ENTRYPOINT_SHA256": digest,
-                },
-            ):
-                entrypoint, runtime_root = module._select_entry_identity(descriptor_path)
-        finally:
-            os.close(descriptor)
-        self.assertEqual(entrypoint, script)
-        self.assertEqual(runtime_root, REPO_ROOT)
-        self.assertEqual(module._ailu_snapshot_descriptor("/proc/self/fd/7"), 7)
-
-    @unittest.skipUnless(os.name == "posix", "Ailu descriptor snapshots are POSIX-only")
-    def test_ailu_descriptor_snapshot_rejects_wrong_hash(self) -> None:
-        module = load_memoryctl()
-        script = SCRIPTS_ROOT / "memoryctl"
-        descriptor = os.open(script, os.O_RDONLY)
-        try:
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "AGENT_MEMORY_AILU_RUNTIME_ROOT": str(REPO_ROOT),
-                    "AGENT_MEMORY_AILU_ENTRYPOINT_SHA256": "0" * 64,
-                },
-            ), self.assertRaisesRegex(
-                SystemExit,
-                "RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_INTEGRITY_MISMATCH",
-            ):
-                module._select_entry_identity(f"/dev/fd/{descriptor}")
-        finally:
-            os.close(descriptor)
-
-    @unittest.skipUnless(os.name == "posix", "Ailu descriptor snapshots are POSIX-only")
-    def test_ailu_descriptor_snapshot_rejects_incomplete_environment(self) -> None:
-        module = load_memoryctl()
-        script = SCRIPTS_ROOT / "memoryctl"
-        digest = hashlib.sha256(script.read_bytes()).hexdigest()
-        descriptor = os.open(script, os.O_RDONLY)
-        try:
-            attempts = (
-                (str(REPO_ROOT), None),
-                (None, digest),
-            )
-            for runtime_root, expected_digest in attempts:
-                with self.subTest(runtime_root=runtime_root is not None):
-                    environment = {}
-                    if runtime_root is not None:
-                        environment["AGENT_MEMORY_AILU_RUNTIME_ROOT"] = runtime_root
-                    if expected_digest is not None:
-                        environment["AGENT_MEMORY_AILU_ENTRYPOINT_SHA256"] = expected_digest
-                    with mock.patch.dict(os.environ, environment, clear=True), self.assertRaisesRegex(
-                        SystemExit,
-                        "RUNTIME_BOOTSTRAP_AILU_SNAPSHOT_ENV_INCOMPLETE",
-                    ):
-                        module._select_entry_identity(f"/dev/fd/{descriptor}")
-        finally:
-            os.close(descriptor)
-
-    @unittest.skipUnless(os.name == "posix", "Ailu descriptor snapshots are POSIX-only")
-    def test_ailu_snapshot_rejects_alternate_non_descriptor_path(self) -> None:
-        module = load_memoryctl()
-        script = SCRIPTS_ROOT / "memoryctl"
-        raw = script.read_bytes()
-        with tempfile.TemporaryDirectory() as temporary:
-            alternate = Path(temporary) / "memoryctl-snapshot"
-            alternate.write_bytes(raw)
-            with mock.patch.dict(
-                os.environ,
-                {
-                    "AGENT_MEMORY_AILU_RUNTIME_ROOT": str(REPO_ROOT),
-                    "AGENT_MEMORY_AILU_ENTRYPOINT_SHA256": hashlib.sha256(raw).hexdigest(),
-                },
-            ), self.assertRaisesRegex(
-                SystemExit,
-                "RUNTIME_BOOTSTRAP_AILU_ENTRYPOINT_PATH_INVALID",
-            ):
-                module._select_entry_identity(str(alternate))
-
     def test_recovery_queries_request_side_effect_free_readiness(self) -> None:
         for action, expected in (("status", True), ("list", True), ("read-target", False)):
             with self.subTest(action=action):
@@ -147,12 +59,12 @@ class MemoryctlInterpreterTests(unittest.TestCase):
                     mock.patch.object(
                         sys,
                         "argv",
-                        ["memoryctl", "--actor", "ailu", "write", action, "--json"],
+                        ["memoryctl", "--actor", "codex", "write", action, "--json"],
                     ),
                     mock.patch.dict(
                         os.environ,
                         {
-                            "AGENT_MEMORY_SESSION_ID": "ailu-readiness-test",
+                            "AGENT_MEMORY_SESSION_ID": "codex-readiness-test",
                             "AGENT_MEMORY_OBSERVABILITY_ENABLED": "false",
                         },
                     ),
@@ -261,7 +173,7 @@ class MemoryctlInterpreterTests(unittest.TestCase):
             "runtime_api_version": 2,
             "writer_protocol_version": 2,
             "state_schema_required": module.STATE_SCHEMA_REQUIRED,
-            "canonical_actors": ["codex", "claude", "ailu"],
+            "canonical_actors": ["codex", "claude", "antigravity"],
             "capabilities": {"write_gateway": module._WRITE_GATEWAY_CAPABILITIES},
             "runtime_root": str(module._ENTRY_ROOT),
             "install_id": anchor["install_id"],
@@ -597,6 +509,50 @@ class MemoryctlInterpreterTests(unittest.TestCase):
             self.assertEqual(module.main(), 0)
         self.assertEqual(lock_states, [("enter", False), ("exit", False)])
 
+    def test_shadow_carryforward_is_a_migration_only_mutation(self) -> None:
+        module = load_memoryctl()
+        completed = subprocess.CompletedProcess([], 0)
+        carryforward_args = [
+            "shadow",
+            "carryforward",
+            "--rolled-back-config",
+            "/private/runtime/backups/rolled-back.toml",
+            "--previous-manifest",
+            "/private/runtime/backups/runtime-tx-1/config/runtime-manifest.json",
+            "--config-backup",
+            "/private/runtime/backups/before-carryforward.toml",
+        ]
+        with mock.patch.object(
+            sys, "argv", ["memoryctl", "--actor", "claude", *carryforward_args]
+        ), mock.patch.object(
+            module.subprocess, "run"
+        ) as rejected, contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(module.main(), 2)
+            rejected.assert_not_called()
+        self.assertIn("shadow mutation commands require --actor migration", stderr.getvalue())
+
+        lock_states: list[bool] = []
+
+        @contextlib.contextmanager
+        def activity_lock(*, enabled: bool = True):
+            lock_states.append(enabled)
+            yield
+
+        with mock.patch.object(
+            sys, "argv", ["memoryctl", "--actor", "migration", *carryforward_args, "--json"]
+        ), mock.patch.object(
+            module, "runtime_shadow_activity_lock", side_effect=activity_lock
+        ), mock.patch.object(
+            module.subprocess, "run", return_value=completed
+        ) as invoked:
+            self.assertEqual(module.main(), 0)
+        command = invoked.call_args.args[0]
+        self.assertTrue(routed_target(command).endswith("agent_memory_shadow.py"))
+        self.assertEqual(command.count("--actor"), 1)
+        self.assertEqual(command[command.index("carryforward") - 1], "--json")
+        # The child takes the exclusive activity lock itself.
+        self.assertEqual(lock_states, [False])
+
     def test_source_wrapper_joins_configured_alternate_shadow_lock_domain(self) -> None:
         if os.name != "posix":
             self.skipTest("shared flock interoperability is validated on POSIX")
@@ -847,227 +803,23 @@ raise SystemExit(module.main())
             self.assertEqual(module.main(), 0)
             invoked.assert_called_once()
 
-    def test_ailu_central_allowlist_rejects_every_low_level_command(self) -> None:
-        forbidden = (
-            "search",
-            "prewrite",
-            "closeout",
-            "audit",
-            "audit-autorun",
-            "claim",
-            "claims",
-            "claims-expire",
-            "observe-deletion",
-            "observe-committed",
-            "doctor",
-            "index",
-            "zvec",
-            "check",
-            "decision-outcomes",
-            "observe",
-            "policy-benchmark",
-            "intent",
-        )
-        for command_name in forbidden:
-            module = load_memoryctl()
-            with (
-                self.subTest(command=command_name),
-                mock.patch.object(
-                    sys,
-                    "argv",
-                    ["memoryctl", "--actor", "ailu", command_name],
-                ),
-                mock.patch.object(module.subprocess, "run") as invoked,
-                contextlib.redirect_stderr(io.StringIO()),
-            ):
-                self.assertEqual(module.main(), 2)
-                invoked.assert_not_called()
-
     def test_unknown_actor_is_rejected_by_the_runtime_parser(self) -> None:
-        module = load_memoryctl()
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                ["memoryctl", "--actor", "retired-client", "version", "--json"],
-            ),
-            contextlib.redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit) as raised,
-        ):
-            module.parse_args()
-        self.assertEqual(raised.exception.code, 2)
-
-    def test_ailu_write_uses_only_the_plugin_session(self) -> None:
-        module = load_memoryctl()
-        completed = subprocess.CompletedProcess([], 0)
-        environment = {
-            "AGENT_MEMORY_SESSION_ID": "ailu-session",
-            "CODEX_THREAD_ID": "outer-codex-session",
-        }
-        with (
-            mock.patch.dict(module.os.environ, environment, clear=True),
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "memoryctl",
-                    "--actor",
-                    "ailu",
-                    "write",
-                    "prepare",
-                    "--json",
-                ],
-            ),
-            mock.patch.object(module.subprocess, "run", return_value=completed) as invoked,
-        ):
-            self.assertEqual(module.main(), 0)
-
-        command = invoked.call_args.args[0]
-        self.assertTrue(routed_target(command).endswith("agent_memory_write.py"))
-        actor_index = command.index("--actor")
-        self.assertEqual(command[actor_index:actor_index + 2], ["--actor", "ailu"])
-        self.assertNotIn("--session-id", command)
-        self.assertNotIn("ailu-session", command)
-        self.assertNotIn("outer-codex-session", command)
-        self.assertIn("prepare", command)
-        child_env = invoked.call_args.kwargs["env"]
-        self.assertEqual(child_env["AGENT_MEMORY_SESSION_ID"], "ailu-session")
-
-    def test_ailu_write_rejects_every_explicit_session_spelling(self) -> None:
-        private_marker = "private-session-argv-probe-94731"
-        variants = (
-            ["--session-id", private_marker],
-            [f"--session-id={private_marker}"],
-            ["--session", private_marker],
-            ["--sess", private_marker],
-        )
-        for variant in variants:
-            module = load_memoryctl()
-            stderr = io.StringIO()
-            with (
-                self.subTest(variant=variant[0]),
-                mock.patch.object(
-                    sys,
-                    "argv",
-                    [
-                        "memoryctl",
-                        "--actor",
-                        "ailu",
-                        "write",
-                        "read-target",
-                        *variant,
-                    ],
-                ),
-                mock.patch.object(module.subprocess, "run") as invoked,
-                contextlib.redirect_stderr(stderr),
-            ):
-                self.assertEqual(module.main(), 2)
-            invoked.assert_not_called()
-            self.assertNotIn(private_marker, stderr.getvalue())
-
-    def test_ailu_retrieve_forwards_distinct_actor(self) -> None:
-        module = load_memoryctl()
-        completed = subprocess.CompletedProcess([], 0)
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "memoryctl",
-                    "--actor",
-                    "ailu",
-                    "retrieve",
-                    "--json",
-                ],
-            ),
-            mock.patch.object(module.subprocess, "run", return_value=completed) as invoked,
-        ):
-            self.assertEqual(module.main(), 0)
-
-        command = invoked.call_args.args[0]
-        self.assertTrue(routed_target(command).endswith("agent_memory_retrieve.py"))
-        self.assertEqual(command[-3:-1], ["--actor", "ailu"])
-        self.assertEqual(command[-1:], ["--json"])
-        self.assertNotIn("project query", command)
-
-    def test_ailu_prewrite_is_not_a_public_command(self) -> None:
-        module = load_memoryctl()
-        stderr = io.StringIO()
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                ["memoryctl", "--actor", "ailu", "prewrite", "summary"],
-            ),
-            mock.patch.object(module.subprocess, "run") as invoked,
-            contextlib.redirect_stderr(stderr),
-        ):
-            self.assertEqual(module.main(), 2)
-        invoked.assert_not_called()
-        self.assertIn("may use only retrieve, write, or version", stderr.getvalue())
-
-    def test_ailu_prewrite_rejects_named_model_asserter(self) -> None:
-        module = load_memoryctl()
-        completed = subprocess.CompletedProcess([], 0)
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "memoryctl",
-                    "--actor",
-                    "ailu",
-                    "prewrite",
-                    "summary",
-                    "--asserted-by",
-                    "opencode",
-                ],
-            ),
-            mock.patch.object(module.subprocess, "run", return_value=completed) as invoked,
-        ):
-            self.assertEqual(module.main(), 2)
-        invoked.assert_not_called()
-
-    def test_ailu_closeout_is_not_a_public_command(self) -> None:
-        module = load_memoryctl()
-        stderr = io.StringIO()
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                ["memoryctl", "--actor", "ailu", "closeout", "--dry-run"],
-            ),
-            mock.patch.object(module, "host_session_id", return_value=""),
-            mock.patch.object(module.subprocess, "run") as invoked,
-            contextlib.redirect_stderr(stderr),
-        ):
-            self.assertEqual(module.main(), 2)
-        invoked.assert_not_called()
-        self.assertIn("may use only retrieve, write, or version", stderr.getvalue())
-
-    def test_ailu_prewrite_rejects_ambiguous_duplicate_asserters(self) -> None:
-        module = load_memoryctl()
-        with (
-            mock.patch.object(
-                sys,
-                "argv",
-                [
-                    "memoryctl",
-                    "--actor",
-                    "ailu",
-                    "prewrite",
-                    "summary",
-                    "--asserted-by",
-                    "user",
-                    "--asserted-by",
-                    "codex",
-                ],
-            ),
-            mock.patch.object(module.subprocess, "run") as invoked,
-            contextlib.redirect_stderr(io.StringIO()),
-        ):
-            self.assertEqual(module.main(), 2)
-        invoked.assert_not_called()
+        # ``ailu`` is the retired application client; it is now as unknown as
+        # any other name.
+        for actor in ("retired-client", "ailu"):
+            with self.subTest(actor=actor):
+                module = load_memoryctl()
+                with (
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        ["memoryctl", "--actor", actor, "version", "--json"],
+                    ),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    module.parse_args()
+                self.assertEqual(raised.exception.code, 2)
 
     def test_core_command_uses_current_python(self) -> None:
         module = load_memoryctl()

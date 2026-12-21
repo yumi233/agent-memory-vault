@@ -28,6 +28,12 @@ try:  # pragma: no cover - exercised by native Windows jobs.
 except ImportError:  # POSIX
     msvcrt = None  # type: ignore[assignment]
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
     RuntimeTransitionError,
     assert_runtime_ready,
@@ -35,6 +41,7 @@ from agent_memory_env import (
     env_value,
     expand_path,
     load_config,
+    parse_toml_fallback,
     reset_config_cache,
 )
 from agent_memory_state import (
@@ -177,7 +184,79 @@ SHADOW_BENCHMARK_METRIC_KEYS = frozenset({"hit_at_5", "mrr"})
 SHADOW_EVIDENCE_REASON_PREFIX = {
     "benchmark-success": "SHADOW_BENCHMARK",
     "stale-canary": "SHADOW_STALE_CANARY",
+    "carryforward-benchmark": "SHADOW_CARRYFORWARD_BENCHMARK",
+    "cutover-rollback": "SHADOW_CUTOVER_ROLLBACK",
 }
+CUTOVER_EVIDENCE_KINDS = frozenset({"cutover-gate", "cutover-carryforward"})
+MAX_CUTOVER_CHAIN_DEPTH = 16
+# Every module whose bytes decide which memories a read returns, in what order,
+# and with what content.  A Runtime upgrade may inherit an earlier seven-day
+# cutover only while all of them, and the vector dependency lock, are
+# byte-identical to the Runtime that passed the gate.
+CARRYFORWARD_RANKING_CORE_FILES = (
+    "agent_memory_embedding_worker.py",
+    "agent_memory_index.py",
+    "agent_memory_intent.py",
+    "agent_memory_retrieve.py",
+    "agent_memory_safety.py",
+    "agent_memory_search.py",
+    "agent_memory_zvec_index.py",
+)
+CARRYFORWARD_RANKING_CORE_SUPPORT_FILES = ("requirements-vector.lock",)
+SHADOW_CARRYFORWARD_BENCHMARK_KEYS = frozenset({
+    "schema_version",
+    "kind",
+    "created_at",
+    "production_config_sha256",
+    "full_required_case_set",
+    "runs",
+    "metrics",
+    "hybrid_cold_ms",
+    "hybrid_warm_p95_ms",
+    "degraded_count",
+    "worker_cold_status",
+    "worker_warm_sample_count",
+    "worker_warm_reused_count",
+    *SHADOW_EPOCH_BENCHMARK_FIELDS,
+    *SHADOW_RUNTIME_BINDING_FIELDS,
+})
+SHADOW_CARRYFORWARD_CANARY_KEYS = frozenset({
+    "identified_before_live_verification",
+    "remaining_after_live_verification",
+    "task_ref_sha256",
+    "memory_version_fingerprint",
+})
+SHADOW_CARRYFORWARD_EVIDENCE_KEYS = frozenset({
+    "schema_version",
+    "kind",
+    "status",
+    "basis",
+    "created_at",
+    "shadow_started_at",
+    "start_attestation_sha256",
+    "root_cutover_evidence_sha256",
+    "parent_evidence_sha256",
+    "parent_evidence_file",
+    "parent_manifest_sha256",
+    "parent_runtime_installed_at",
+    "rollback_attestation_sha256",
+    "rolled_back_config_sha256",
+    "from_config_sha256",
+    "production_config_sha256",
+    "ranking_core_sha256",
+    "ranking_core_file_count",
+    "benchmark_attestation_sha256",
+    "canary",
+    *SHADOW_RUNTIME_BINDING_FIELDS,
+})
+SHADOW_CUTOVER_ROLLBACK_KEYS = frozenset({
+    "schema_version",
+    "kind",
+    "created_at",
+    "cutover_config_sha256",
+    "restored_config_sha256",
+    *SHADOW_RUNTIME_BINDING_FIELDS,
+})
 
 
 class ShadowGateError(RuntimeError):
@@ -925,21 +1004,24 @@ def _strict_private_attestation(
     return payload, raw
 
 
+def _strict_timestamp_text(value: object, reason: str) -> dt.datetime:
+    if type(value) is not str:
+        raise ShadowGateError(reason)
+    try:
+        parsed = parse_timestamp(value)
+    except (TypeError, ValueError) as exc:
+        raise ShadowGateError(reason) from exc
+    if parsed.isoformat() != value:
+        raise ShadowGateError(reason)
+    return parsed
+
+
 def _strict_evidence_timestamp(
     value: object,
     *,
     kind: str,
 ) -> dt.datetime:
-    malformed_reason = _attestation_reason(kind, "ATTESTATION_MALFORMED")
-    if type(value) is not str:
-        raise ShadowGateError(malformed_reason)
-    try:
-        parsed = parse_timestamp(value)
-    except (TypeError, ValueError) as exc:
-        raise ShadowGateError(malformed_reason) from exc
-    if parsed.isoformat() != value:
-        raise ShadowGateError(malformed_reason)
-    return parsed
+    return _strict_timestamp_text(value, _attestation_reason(kind, "ATTESTATION_MALFORMED"))
 
 
 def _validate_attestation_shape(
@@ -1902,26 +1984,7 @@ def restart_shadow(
         }
 
 
-def write_benchmark_attestation(
-    output: dict[str, Any],
-    *,
-    dataset_sha256: str,
-    production_config_digest: str,
-) -> dict[str, Any]:
-    """Persist a successful private quality result without query/path/URL data."""
-
-    if os.environ.get("MEMORY_ACTOR", "").strip() != "migration":
-        raise ShadowGateError("SHADOW_MUTATION_REQUIRES_MIGRATION_ACTOR")
-    binding = runtime_binding()
-    epoch = current_shadow_epoch(binding)
-    if epoch is None:
-        raise ShadowGateError("SHADOW_NOT_STARTED")
-    start_payload = epoch["root_payload"]
-    start_digest = str(epoch["root_attestation_sha256"])
-    epoch_number = int(epoch["head_number"])
-    epoch_digest = str(epoch["head_attestation_sha256"])
-    epoch_started_at_value = epoch["head_started_at"]
-    epoch_started_at = epoch_started_at_value.isoformat()
+def _benchmark_output_dataset(output: dict[str, Any], dataset_sha256: str) -> str:
     if output.get("status") != "ok" or output.get("gate_failures"):
         raise ShadowGateError("BENCHMARK_GATE_NOT_PASSED")
     if int(output.get("runs") or 0) != 3:
@@ -1929,13 +1992,10 @@ def write_benchmark_attestation(
     dataset_digest = str(dataset_sha256)
     if SHA256_RE.fullmatch(dataset_digest) is None:
         raise ShadowGateError("BENCHMARK_DATASET_DIGEST_INVALID")
-    current_config_digest = production_config_sha256()
-    if (
-        SHA256_RE.fullmatch(str(production_config_digest)) is None
-        or production_config_digest != current_config_digest
-        or production_config_digest != start_payload.get("production_config_sha256")
-    ):
-        raise ShadowGateError("BENCHMARK_PRODUCTION_CONFIG_MISMATCH")
+    return dataset_digest
+
+
+def _benchmark_output_cases(output: dict[str, Any]) -> tuple[str, int, int]:
     required_set_digest = str(output.get("required_case_set_sha256") or "")
     if (
         output.get("full_required_case_set") is not True
@@ -1951,22 +2011,20 @@ def write_benchmark_attestation(
         or case_count < required_count
     ):
         raise ShadowGateError("BENCHMARK_REQUIRED_CASES_MISSING")
-    pinned_fields = {
-        "dataset_sha256": dataset_digest,
-        "required_case_set_sha256": required_set_digest,
-        "case_count": case_count,
-        "required_case_count": required_count,
-        "mandatory_auto_archive_case_count": int(
-            output.get("mandatory_auto_archive_case_count") or 0
-        ),
-    }
-    if any(start_payload.get(key) != value for key, value in pinned_fields.items()):
-        raise ShadowGateError("BENCHMARK_DOES_NOT_MATCH_SHADOW_START")
+    return required_set_digest, case_count, required_count
+
+
+def _benchmark_output_quality(output: dict[str, Any]) -> dict[str, Any]:
+    """Apply the shared quality, latency, and Worker lifecycle thresholds."""
+
     if (
         int(output.get("mandatory_auto_archive_case_count") or 0) < 1
         or output.get("mandatory_auto_archive_passed") is not True
     ):
         raise ShadowGateError("BENCHMARK_MANDATORY_AUTO_ARCHIVE_CASE_MISSING")
+    required = output.get("required")
+    if not isinstance(required, dict):
+        raise ShadowGateError("BENCHMARK_REQUIRED_CASES_MISSING")
     backend_metrics: dict[str, dict[str, float]] = {}
     for backend in ("sqlite", "vector", "hybrid", "canonical_retrieve"):
         raw = required.get(backend)
@@ -2007,6 +2065,58 @@ def write_benchmark_attestation(
         or int(lifecycle.get("failed_or_degraded_count") or 0) != 0
     ):
         raise ShadowGateError("BENCHMARK_WORKER_LIFECYCLE_FAILED")
+    return {
+        "metrics": backend_metrics,
+        "hybrid_cold_ms": round(cold, 3),
+        "hybrid_warm_p95_ms": round(warm, 3),
+        "degraded_count": 0,
+        "worker_cold_status": "started",
+        "worker_warm_sample_count": warm_samples,
+        "worker_warm_reused_count": warm_samples,
+    }
+
+
+def write_benchmark_attestation(
+    output: dict[str, Any],
+    *,
+    dataset_sha256: str,
+    production_config_digest: str,
+) -> dict[str, Any]:
+    """Persist a successful private quality result without query/path/URL data."""
+
+    if os.environ.get("MEMORY_ACTOR", "").strip() != "migration":
+        raise ShadowGateError("SHADOW_MUTATION_REQUIRES_MIGRATION_ACTOR")
+    binding = runtime_binding()
+    epoch = current_shadow_epoch(binding)
+    if epoch is None:
+        raise ShadowGateError("SHADOW_NOT_STARTED")
+    start_payload = epoch["root_payload"]
+    start_digest = str(epoch["root_attestation_sha256"])
+    epoch_number = int(epoch["head_number"])
+    epoch_digest = str(epoch["head_attestation_sha256"])
+    epoch_started_at_value = epoch["head_started_at"]
+    epoch_started_at = epoch_started_at_value.isoformat()
+    dataset_digest = _benchmark_output_dataset(output, dataset_sha256)
+    current_config_digest = production_config_sha256()
+    if (
+        SHA256_RE.fullmatch(str(production_config_digest)) is None
+        or production_config_digest != current_config_digest
+        or production_config_digest != start_payload.get("production_config_sha256")
+    ):
+        raise ShadowGateError("BENCHMARK_PRODUCTION_CONFIG_MISMATCH")
+    required_set_digest, case_count, required_count = _benchmark_output_cases(output)
+    pinned_fields = {
+        "dataset_sha256": dataset_digest,
+        "required_case_set_sha256": required_set_digest,
+        "case_count": case_count,
+        "required_case_count": required_count,
+        "mandatory_auto_archive_case_count": int(
+            output.get("mandatory_auto_archive_case_count") or 0
+        ),
+    }
+    if any(start_payload.get(key) != value for key, value in pinned_fields.items()):
+        raise ShadowGateError("BENCHMARK_DOES_NOT_MATCH_SHADOW_START")
+    quality = _benchmark_output_quality(output)
     payload = {
         "schema_version": 1,
         "kind": "benchmark-success",
@@ -2021,13 +2131,7 @@ def write_benchmark_attestation(
         "runs": 3,
         "case_count": case_count,
         "required_case_count": required_count,
-        "metrics": backend_metrics,
-        "hybrid_cold_ms": round(cold, 3),
-        "hybrid_warm_p95_ms": round(warm, 3),
-        "degraded_count": 0,
-        "worker_cold_status": "started",
-        "worker_warm_sample_count": warm_samples,
-        "worker_warm_reused_count": warm_samples,
+        **quality,
         **(
             {
                 "epoch_attestation_sha256": epoch_digest,
@@ -2047,18 +2151,54 @@ def write_benchmark_attestation(
     }
 
 
-def run_stale_canary(*, actor: str) -> dict[str, Any]:
-    if actor != "migration":
+def write_carryforward_benchmark_attestation(
+    output: dict[str, Any],
+    *,
+    dataset_sha256: str,
+    production_config_digest: str,
+) -> dict[str, Any]:
+    """Persist the same private quality gate for an upgraded Runtime.
+
+    There is deliberately no shadow epoch here.  The attestation binds only
+    this Runtime and its published shadow-mode baseline; ``carryforward``
+    checks it against the dataset pinned by the original seven-day start.
+    """
+
+    if os.environ.get("MEMORY_ACTOR", "").strip() != "migration":
         raise ShadowGateError("SHADOW_MUTATION_REQUIRES_MIGRATION_ACTOR")
     binding = runtime_binding()
-    epoch = current_shadow_epoch(binding)
-    if epoch is None:
-        raise ShadowGateError("SHADOW_NOT_STARTED")
-    start_digest = str(epoch["root_attestation_sha256"])
-    epoch_number = int(epoch["head_number"])
-    epoch_digest = str(epoch["head_attestation_sha256"])
-    epoch_started_at_value = epoch["head_started_at"]
-    epoch_started_at = epoch_started_at_value.isoformat()
+    dataset_digest = _benchmark_output_dataset(output, dataset_sha256)
+    current_config_digest = production_config_sha256()
+    if (
+        SHA256_RE.fullmatch(str(production_config_digest)) is None
+        or production_config_digest != current_config_digest
+        or production_config_digest != _published_config_sha256()
+    ):
+        raise ShadowGateError("BENCHMARK_PRODUCTION_CONFIG_MISMATCH")
+    required_set_digest, case_count, required_count = _benchmark_output_cases(output)
+    quality = _benchmark_output_quality(output)
+    payload = {
+        "schema_version": 1,
+        "kind": "carryforward-benchmark",
+        "created_at": _normalized_utc().isoformat(),
+        "production_config_sha256": production_config_digest,
+        "dataset_sha256": dataset_digest,
+        "required_case_set_sha256": required_set_digest,
+        "case_count": case_count,
+        "required_case_count": required_count,
+        "mandatory_auto_archive_case_count": int(output.get("mandatory_auto_archive_case_count") or 0),
+        "full_required_case_set": True,
+        "runs": 3,
+        **quality,
+        **binding,
+    }
+    _path, digest = _exclusive_json("carryforward-benchmark", payload)
+    return {"ok": True, "carryforward_benchmark_attestation_sha256": digest}
+
+
+def _execute_stale_canary() -> dict[str, Any]:
+    """Prove stale adoption is detected and then cleared by live verification."""
+
     import agent_memory_observability as observability
 
     raw_task = "shadow-canary-" + uuid.uuid4().hex
@@ -2098,18 +2238,36 @@ def run_stale_canary(*, actor: str) -> dict[str, Any]:
     cleared = observability.adopted_stale_without_verification("test", raw_task)
     if identified != 1 or cleared != 0:
         raise ShadowGateError("STALE_ADOPTION_CANARY_FAILED")
-    payload = {
-        "schema_version": 1,
-        "kind": "stale-canary",
-        "created_at": _evidence_created_at(epoch_started_at_value),
-        "shadow_started_at": epoch_started_at,
-        "start_attestation_sha256": start_digest,
+    return {
         "identified_before_live_verification": identified,
         "remaining_after_live_verification": cleared,
         "task_ref_sha256": hashlib.sha256(task_id.encode("ascii")).hexdigest(),
         "memory_version_fingerprint": hashlib.sha256(
             f"{memory_id}:{content_sha}".encode("ascii")
         ).hexdigest(),
+    }
+
+
+def run_stale_canary(*, actor: str) -> dict[str, Any]:
+    if actor != "migration":
+        raise ShadowGateError("SHADOW_MUTATION_REQUIRES_MIGRATION_ACTOR")
+    binding = runtime_binding()
+    epoch = current_shadow_epoch(binding)
+    if epoch is None:
+        raise ShadowGateError("SHADOW_NOT_STARTED")
+    start_digest = str(epoch["root_attestation_sha256"])
+    epoch_number = int(epoch["head_number"])
+    epoch_digest = str(epoch["head_attestation_sha256"])
+    epoch_started_at_value = epoch["head_started_at"]
+    epoch_started_at = epoch_started_at_value.isoformat()
+    canary = _execute_stale_canary()
+    payload = {
+        "schema_version": 1,
+        "kind": "stale-canary",
+        "created_at": _evidence_created_at(epoch_started_at_value),
+        "shadow_started_at": epoch_started_at,
+        "start_attestation_sha256": start_digest,
+        **canary,
         **(
             {
                 "epoch_attestation_sha256": epoch_digest,
@@ -2224,7 +2382,7 @@ def _candidate_disposition_metrics(
     for row in rows:
         actor = str(row["actor"] or "").strip().casefold()
         task_id = str(row["task_id"] or "")
-        if actor not in {"codex", "claude"} or not task_id:
+        if actor not in agent_hosts.AGENT_HOST_SET or not task_id:
             continue
         event_order = int(row["id"])
         event_type = str(row["event_type"] or "")
@@ -2829,6 +2987,127 @@ def _atomic_config(raw: bytes, *, expected: bytes) -> None:
     reset_config_cache()
 
 
+def _validate_carryforward_evidence_shape(payload: dict[str, Any]) -> None:
+    reason = "SHADOW_CUTOVER_CHAIN_INVALID"
+    canary = payload.get("canary")
+    if (
+        set(payload) != SHADOW_CARRYFORWARD_EVIDENCE_KEYS
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != 1
+        or payload.get("kind") != "cutover-carryforward"
+        or payload.get("status") != "passed"
+        or payload.get("basis") != "runtime-upgrade"
+        or type(payload.get("ranking_core_file_count")) is not int
+        or payload.get("ranking_core_file_count")
+        != len(CARRYFORWARD_RANKING_CORE_FILES) + len(CARRYFORWARD_RANKING_CORE_SUPPORT_FILES)
+        or any(
+            type(payload.get(key)) is not str
+            or SHA256_RE.fullmatch(payload[key]) is None
+            for key in (
+                "start_attestation_sha256",
+                "root_cutover_evidence_sha256",
+                "parent_evidence_sha256",
+                "parent_manifest_sha256",
+                "rollback_attestation_sha256",
+                "rolled_back_config_sha256",
+                "from_config_sha256",
+                "production_config_sha256",
+                "ranking_core_sha256",
+                "benchmark_attestation_sha256",
+                "manifest_sha256",
+                "install_id_sha256",
+            )
+        )
+        or type(payload.get("parent_evidence_file")) is not str
+        or not payload["parent_evidence_file"]
+        or payload.get("from_config_sha256") != payload.get("production_config_sha256")
+        or payload.get("parent_manifest_sha256") == payload.get("manifest_sha256")
+        or not isinstance(canary, dict)
+        or set(canary) != SHADOW_CARRYFORWARD_CANARY_KEYS
+        or canary.get("identified_before_live_verification") != 1
+        or canary.get("remaining_after_live_verification") != 0
+        or any(
+            type(canary.get(key)) is not str
+            or SHA256_RE.fullmatch(canary[key]) is None
+            for key in ("task_ref_sha256", "memory_version_fingerprint")
+        )
+    ):
+        raise ShadowGateError(reason)
+    for key in (
+        "created_at",
+        "shadow_started_at",
+        "parent_runtime_installed_at",
+        "runtime_installed_at",
+    ):
+        _strict_timestamp_text(payload.get(key), reason)
+
+
+def _verified_cutover_evidence_chain(
+    evidence_payload: dict[str, Any],
+    *,
+    expected_config_sha256: str,
+) -> tuple[dict[str, Any], str]:
+    """Walk carry-forward links back to their seven-day ``cutover-gate``.
+
+    Each link is pinned by digest and must restate the same published
+    shadow-mode baseline.  Returns the root gate payload and its digest.
+    """
+
+    reason = "SHADOW_CUTOVER_CHAIN_INVALID"
+    current = evidence_payload
+    root_digest = ""
+    seen: set[str] = set()
+    for _depth in range(MAX_CUTOVER_CHAIN_DEPTH + 1):
+        if (
+            current.get("kind") not in CUTOVER_EVIDENCE_KINDS
+            or current.get("status") != "passed"
+            or current.get("production_config_sha256") != expected_config_sha256
+        ):
+            raise ShadowGateError(reason)
+        if current.get("kind") == "cutover-gate":
+            if not root_digest or SHA256_RE.fullmatch(
+                str(current.get("start_attestation_sha256") or "")
+            ) is None:
+                raise ShadowGateError(reason)
+            return current, root_digest
+        _validate_carryforward_evidence_shape(current)
+        parent_digest = str(current["parent_evidence_sha256"])
+        parent_path = Path(str(current["parent_evidence_file"]))
+        if parent_digest in seen or not _beneath_config_root(parent_path):
+            raise ShadowGateError(reason)
+        seen.add(parent_digest)
+        try:
+            parent_payload, parent_raw = _json_file(parent_path)
+        except ShadowGateError as exc:
+            raise ShadowGateError(reason) from exc
+        if (
+            sha256_bytes(parent_raw) != parent_digest
+            or parent_payload.get("manifest_sha256") != current.get("parent_manifest_sha256")
+            or parent_payload.get("runtime_installed_at")
+            != current.get("parent_runtime_installed_at")
+        ):
+            raise ShadowGateError(reason)
+        if parent_payload.get("kind") == "cutover-gate":
+            if (
+                parent_digest != current.get("root_cutover_evidence_sha256")
+                or parent_payload.get("start_attestation_sha256")
+                != current.get("start_attestation_sha256")
+                or parent_payload.get("shadow_started_at") != current.get("shadow_started_at")
+            ):
+                raise ShadowGateError(reason)
+        elif (
+            parent_payload.get("root_cutover_evidence_sha256")
+            != current.get("root_cutover_evidence_sha256")
+            or parent_payload.get("start_attestation_sha256")
+            != current.get("start_attestation_sha256")
+            or parent_payload.get("shadow_started_at") != current.get("shadow_started_at")
+        ):
+            raise ShadowGateError(reason)
+        root_digest = parent_digest
+        current = parent_payload
+    raise ShadowGateError("SHADOW_CUTOVER_CHAIN_TOO_DEEP")
+
+
 def verify_cutover_config(
     raw: bytes,
     payload: dict[str, Any],
@@ -2875,7 +3154,7 @@ def verify_cutover_config(
             return {"ok": False, "reason_code": "SHADOW_CUTOVER_EVIDENCE_MISMATCH"}
         binding = runtime_binding()
         if (
-            evidence_payload.get("kind") != "cutover-gate"
+            evidence_payload.get("kind") not in CUTOVER_EVIDENCE_KINDS
             or evidence_payload.get("status") != "passed"
             or evidence_payload.get("manifest_sha256") != binding["manifest_sha256"]
             or fields["manifest_sha256"] != binding["manifest_sha256"]
@@ -2883,6 +3162,23 @@ def verify_cutover_config(
             or evidence_payload.get("production_config_sha256") != expected_config_sha256
         ):
             return {"ok": False, "reason_code": "SHADOW_CUTOVER_RUNTIME_MISMATCH"}
+        if evidence_payload.get("kind") == "cutover-carryforward":
+            # A carried-forward cutover is bound to the complete identity of
+            # the upgraded Runtime and must chain back to a seven-day gate.
+            if (
+                evidence_payload.get("runtime_installed_at") != binding["runtime_installed_at"]
+                or evidence_payload.get("install_id_sha256") != binding["install_id_sha256"]
+            ):
+                return {"ok": False, "reason_code": "SHADOW_CUTOVER_RUNTIME_MISMATCH"}
+            try:
+                _verified_cutover_evidence_chain(
+                    evidence_payload,
+                    expected_config_sha256=expected_config_sha256,
+                )
+            except ShadowGateError:
+                return {"ok": False, "reason_code": "SHADOW_CUTOVER_CHAIN_INVALID"}
+            if fields["shadow_started_at"] != evidence_payload.get("shadow_started_at"):
+                return {"ok": False, "reason_code": "SHADOW_CUTOVER_CHAIN_INVALID"}
         expected_raw = render_cutover_config(
             backup_raw,
             evidence_sha256=fields["cutover_evidence_sha256"],
@@ -3105,9 +3401,506 @@ def _rollback_locked(*, backup_path: str) -> dict[str, Any]:
     return {"ok": True, "status": "rolled_back", "rollback_attestation_sha256": digest}
 
 
+def _parse_config_bytes(raw: bytes) -> dict[str, Any]:
+    try:
+        text = raw.decode("utf-8")
+        payload = tomllib.loads(text) if tomllib is not None else parse_toml_fallback(text)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ShadowGateError("SHADOW_CONFIG_ENCODING_INVALID") from exc
+    if not isinstance(payload, dict):
+        raise ShadowGateError("SHADOW_CONFIG_ENCODING_INVALID")
+    return payload
+
+
+def _config_sections(payload: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    semantic = payload.get("semantic_retrieval")
+    observability = payload.get("observability")
+    shadow = payload.get("shadow")
+    return (
+        semantic if isinstance(semantic, dict) else {},
+        observability if isinstance(observability, dict) else {},
+        shadow if isinstance(shadow, dict) else {},
+    )
+
+
+def _declares_cutover(payload: dict[str, Any]) -> bool:
+    semantic, observability, shadow = _config_sections(payload)
+    return (
+        semantic.get("ranking_version") == "hybrid-v2"
+        or observability.get("stale_adoption_enforcement") == "enforce"
+        or observability.get("metadata_enforcement") == "enforce"
+        or shadow.get("status") == "cutover"
+    )
+
+
+def _is_shadow_baseline(payload: dict[str, Any]) -> bool:
+    semantic, observability, shadow = _config_sections(payload)
+    return (
+        semantic.get("ranking_version") == "hybrid-v2-shadow"
+        and observability.get("stale_adoption_enforcement") == "shadow"
+        and observability.get("metadata_enforcement") == "shadow"
+        and observability.get("enabled") is True
+        and shadow.get("status") == "observing"
+    )
+
+
+def upgrade_transition_report() -> dict[str, Any]:
+    """Read-only installer probe: may a different Runtime be published now?
+
+    A cutover is bound to the exact Runtime manifest that passed its gate.
+    Publishing any other Runtime under it makes every production Hybrid v2
+    read fail closed, so the cutover must be rolled back on the installed
+    Runtime first and re-established afterwards.
+    """
+
+    base: dict[str, Any] = {"schema_version": 1, "mutation": "none"}
+    try:
+        payload = _parse_config_bytes(_regular_bytes(config_path(), max_bytes=2 * 1024 * 1024))
+    except (OSError, ShadowGateError):
+        return {
+            **base,
+            "status": "unavailable",
+            "active_cutover": None,
+            "reason_code": "SHADOW_CONFIG_UNREADABLE",
+        }
+    if not _declares_cutover(payload):
+        return {**base, "status": "not_applicable", "active_cutover": False, "reason_code": ""}
+    if not cutover_active():
+        return {
+            **base,
+            "status": "recovery_required",
+            "active_cutover": True,
+            "cutover_verified_for_installed_runtime": False,
+            "reason_code": "SHADOW_CUTOVER_UNVERIFIABLE",
+        }
+    return {
+        **base,
+        "status": "rollback_required",
+        "active_cutover": True,
+        "cutover_verified_for_installed_runtime": True,
+        "reason_code": "SHADOW_CUTOVER_UPGRADE_REQUIRES_ROLLBACK",
+        "before_install": ["shadow rollback --config-backup NEW_PRIVATE_PATH"],
+        "after_install": [
+            "retrieval-benchmark --attest-carryforward, then shadow carryforward",
+            "or shadow start for a new seven-day period",
+        ],
+    }
+
+
+def _private_runtime_bytes(path_value: object, *, reason: str) -> tuple[Path, bytes]:
+    """Read one owner-only regular file beneath the private Runtime."""
+
+    lexical = Path(os.path.abspath(os.path.expanduser(str(path_value or ""))))
+    try:
+        lexical.resolve().relative_to(CONFIG_ROOT.resolve())
+        assert_no_symlink_beneath(CONFIG_ROOT, lexical, include_leaf=True)
+        metadata = lexical.lstat()
+        current_uid = os.geteuid() if hasattr(os, "geteuid") else metadata.st_uid
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != current_uid
+            or (os.name == "posix" and stat.S_IMODE(metadata.st_mode) & 0o077)
+        ):
+            raise ShadowGateError(reason)
+        raw = _regular_bytes(lexical, max_bytes=2 * 1024 * 1024)
+    except (OSError, StateSecurityError, ValueError, ShadowGateError) as exc:
+        raise ShadowGateError(reason) from exc
+    return lexical, raw
+
+
+def _private_evidence_rows(
+    kind: str,
+    keys: frozenset[str],
+) -> list[tuple[Path, dict[str, Any], str]]:
+    """Strictly read every private evidence file of one kind."""
+
+    malformed = _attestation_reason(kind, "ATTESTATION_MALFORMED")
+    _assert_private_shadow_root()
+    if not SHADOW_ROOT.is_dir() or SHADOW_ROOT.is_symlink():
+        return []
+    rows: list[tuple[Path, dict[str, Any], str]] = []
+    seen_digests: set[str] = set()
+    for path in sorted(SHADOW_ROOT.glob(f"{kind}-*.json")):
+        payload, raw = _strict_private_attestation(path, kind=kind)
+        if (
+            set(payload) != keys
+            or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
+            or payload.get("kind") != kind
+            or any(
+                type(payload.get(key)) is not str
+                or SHA256_RE.fullmatch(payload[key]) is None
+                for key in ("manifest_sha256", "install_id_sha256")
+            )
+        ):
+            raise ShadowGateError(malformed)
+        _strict_timestamp_text(payload.get("created_at"), malformed)
+        _strict_timestamp_text(payload.get("runtime_installed_at"), malformed)
+        digest = sha256_bytes(raw)
+        if digest in seen_digests:
+            raise ShadowGateError(_attestation_reason(kind, "DUPLICATE_ATTESTATION"))
+        seen_digests.add(digest)
+        rows.append((path, payload, digest))
+    return rows
+
+
+def _carryforward_benchmark_rows() -> list[tuple[Path, dict[str, Any], str]]:
+    rows = _private_evidence_rows("carryforward-benchmark", SHADOW_CARRYFORWARD_BENCHMARK_KEYS)
+    malformed = "SHADOW_CARRYFORWARD_BENCHMARK_ATTESTATION_MALFORMED"
+    integer_fields = (
+        "runs",
+        "case_count",
+        "required_case_count",
+        "mandatory_auto_archive_case_count",
+        "degraded_count",
+        "worker_warm_sample_count",
+        "worker_warm_reused_count",
+    )
+    for _path, payload, _digest in rows:
+        metrics = payload.get("metrics")
+        if (
+            any(type(payload.get(key)) is not int for key in integer_fields)
+            or any(
+                type(payload.get(key)) is not str
+                or SHA256_RE.fullmatch(payload[key]) is None
+                for key in ("dataset_sha256", "required_case_set_sha256", "production_config_sha256")
+            )
+            or payload.get("full_required_case_set") is not True
+            or type(payload.get("worker_cold_status")) is not str
+            or type(payload.get("hybrid_cold_ms")) not in {int, float}
+            or type(payload.get("hybrid_warm_p95_ms")) not in {int, float}
+            or not isinstance(metrics, dict)
+            or set(metrics) != SHADOW_BENCHMARK_BACKENDS
+            or any(
+                not isinstance(metrics.get(backend), dict)
+                or set(metrics[backend]) != SHADOW_BENCHMARK_METRIC_KEYS
+                or any(
+                    type(metrics[backend][key]) not in {int, float}
+                    for key in SHADOW_BENCHMARK_METRIC_KEYS
+                )
+                for backend in SHADOW_BENCHMARK_BACKENDS
+            )
+        ):
+            raise ShadowGateError(malformed)
+    return rows
+
+
+def _carryforward_benchmark_passes(payload: dict[str, Any]) -> bool:
+    metrics = payload["metrics"]
+    values = [
+        (float(metrics[backend]["hit_at_5"]), float(metrics[backend]["mrr"]))
+        for backend in SHADOW_BENCHMARK_BACKENDS
+    ]
+    cold = float(payload["hybrid_cold_ms"])
+    warm = float(payload["hybrid_warm_p95_ms"])
+    return (
+        all(
+            math.isfinite(hit5) and math.isfinite(mrr) and hit5 == 1.0 and 0.90 <= mrr <= 1.0
+            for hit5, mrr in values
+        )
+        and math.isfinite(cold)
+        and math.isfinite(warm)
+        and 0 < cold <= 8000
+        and 0 < warm <= 1000
+        and payload["runs"] == 3
+        and payload["degraded_count"] == 0
+        and payload["worker_cold_status"] == "started"
+        and payload["worker_warm_sample_count"] >= 1
+        and payload["worker_warm_reused_count"] == payload["worker_warm_sample_count"]
+        and payload["required_case_count"] >= MIN_PINNED_REQUIRED_CASES
+        and payload["case_count"] >= payload["required_case_count"]
+        and payload["mandatory_auto_archive_case_count"] >= 1
+    )
+
+
+def _ranking_core_digest(manifest: dict[str, Any]) -> str:
+    files = manifest.get("files")
+    support = manifest.get("support_files")
+    if not isinstance(files, dict) or not isinstance(support, dict):
+        raise ShadowGateError("SHADOW_CARRYFORWARD_MANIFEST_INVALID")
+    selected: dict[str, str] = {}
+    for group, names, prefix in (
+        (files, CARRYFORWARD_RANKING_CORE_FILES, "scripts/"),
+        (support, CARRYFORWARD_RANKING_CORE_SUPPORT_FILES, ""),
+    ):
+        for name in names:
+            value = group.get(name)
+            if type(value) is not str or SHA256_RE.fullmatch(value) is None:
+                raise ShadowGateError("SHADOW_CARRYFORWARD_MANIFEST_INVALID")
+            selected[prefix + name] = value
+    return sha256_bytes(
+        json.dumps(selected, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    )
+
+
+def carryforward(
+    *,
+    actor: str,
+    rolled_back_config: str,
+    previous_manifest: str,
+    backup_path: str,
+) -> dict[str, Any]:
+    """Re-bind a rolled-back seven-day cutover to an upgraded Runtime.
+
+    Allowed only when every ranking-core file is byte-identical to the Runtime
+    that passed the gate: its real-traffic evidence still describes this read
+    path, while the private benchmark and stale canary run again on the new
+    Runtime.  Anything else needs a new seven-day shadow period.
+    """
+
+    if actor != "migration":
+        raise ShadowGateError("SHADOW_MUTATION_REQUIRES_MIGRATION_ACTOR")
+    with _shadow_start_transaction_lock(), _shadow_activity_lock(exclusive=True):
+        return _carryforward_locked(
+            rolled_back_config=rolled_back_config,
+            previous_manifest=previous_manifest,
+            backup_path=backup_path,
+        )
+
+
+def _carryforward_locked(
+    *,
+    rolled_back_config: str,
+    previous_manifest: str,
+    backup_path: str,
+) -> dict[str, Any]:
+    binding = runtime_binding()
+    target = config_path()
+    original = _regular_bytes(target, max_bytes=2 * 1024 * 1024)
+    original_sha = sha256_bytes(original)
+    if original_sha != _published_config_sha256():
+        raise ShadowGateError("SHADOW_CARRYFORWARD_BASELINE_NOT_PUBLISHED")
+    if not _is_shadow_baseline(_parse_config_bytes(original)):
+        raise ShadowGateError("SHADOW_CARRYFORWARD_BASELINE_INVALID")
+
+    # The rolled-back config must be exactly one cutover transform of this
+    # published baseline; that also fixes which evidence it activated.
+    _rolled_path, rolled_raw = _private_runtime_bytes(
+        rolled_back_config,
+        reason="SHADOW_CARRYFORWARD_ROLLED_BACK_CONFIG_UNSAFE",
+    )
+    rolled_sha = sha256_bytes(rolled_raw)
+    rolled_shadow = _config_sections(_parse_config_bytes(rolled_raw))[2]
+    fields = {
+        name: str(rolled_shadow.get(name, ""))
+        for name in (
+            "shadow_started_at", "runtime_installed_at", "manifest_sha256",
+            "cutover_evidence_sha256", "cutover_evidence_file",
+            "cutover_from_config_sha256", "cutover_config_backup", "cutover_at",
+        )
+    }
+    if (
+        any(not value for value in fields.values())
+        or fields["cutover_from_config_sha256"] != original_sha
+        or render_cutover_config(
+            original,
+            evidence_sha256=fields["cutover_evidence_sha256"],
+            evidence_file=fields["cutover_evidence_file"],
+            backup_file=fields["cutover_config_backup"],
+            from_config_sha256=fields["cutover_from_config_sha256"],
+            shadow_started_at=fields["shadow_started_at"],
+            runtime_installed_at=fields["runtime_installed_at"],
+            manifest_sha256=fields["manifest_sha256"],
+            cutover_at=fields["cutover_at"],
+        ) != rolled_raw
+    ):
+        raise ShadowGateError("SHADOW_CARRYFORWARD_ROLLED_BACK_CONFIG_MISMATCH")
+
+    parent_path = Path(fields["cutover_evidence_file"])
+    if not _beneath_config_root(parent_path):
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PARENT_EVIDENCE_INVALID")
+    try:
+        parent, parent_raw = _json_file(parent_path)
+    except ShadowGateError as exc:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PARENT_EVIDENCE_INVALID") from exc
+    parent_sha = sha256_bytes(parent_raw)
+    if (
+        parent_sha != fields["cutover_evidence_sha256"]
+        or parent.get("kind") not in CUTOVER_EVIDENCE_KINDS
+        or parent.get("status") != "passed"
+        or parent.get("production_config_sha256") != original_sha
+        or parent.get("manifest_sha256") != fields["manifest_sha256"]
+        or parent.get("runtime_installed_at") != fields["runtime_installed_at"]
+        or parent.get("shadow_started_at") != fields["shadow_started_at"]
+    ):
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PARENT_EVIDENCE_INVALID")
+    if parent["manifest_sha256"] == binding["manifest_sha256"]:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_RUNTIME_UNCHANGED")
+    if parent["kind"] == "cutover-gate":
+        root, root_sha = parent, parent_sha
+    else:
+        try:
+            root, root_sha = _verified_cutover_evidence_chain(
+                parent,
+                expected_config_sha256=original_sha,
+            )
+        except ShadowGateError as exc:
+            raise ShadowGateError("SHADOW_CARRYFORWARD_PARENT_EVIDENCE_INVALID") from exc
+    root_start_digest = str(root.get("start_attestation_sha256") or "")
+    if SHA256_RE.fullmatch(root_start_digest) is None:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PARENT_EVIDENCE_INVALID")
+
+    # The previous Runtime rolled that exact cutover back before this install.
+    rollbacks = [
+        row
+        for row in _private_evidence_rows("cutover-rollback", SHADOW_CUTOVER_ROLLBACK_KEYS)
+        if row[1].get("cutover_config_sha256") == rolled_sha
+        and row[1].get("restored_config_sha256") == original_sha
+        and row[1].get("manifest_sha256") == parent["manifest_sha256"]
+        and row[1].get("runtime_installed_at") == parent["runtime_installed_at"]
+    ]
+    if not rollbacks:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_ROLLBACK_MISSING")
+    _rollback_path, rollback_payload, rollback_sha = max(
+        rollbacks,
+        key=lambda row: parse_timestamp(row[1]["created_at"]),
+    )
+    rolled_back_at = parse_timestamp(rollback_payload["created_at"])
+    installed_at = parse_timestamp(binding["runtime_installed_at"])
+    if rolled_back_at > installed_at:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_ROLLBACK_ORDER_INVALID")
+
+    # Every ranking-core file must be byte-identical to the gated Runtime.
+    _previous_path, previous_raw = _private_runtime_bytes(
+        previous_manifest,
+        reason="SHADOW_CARRYFORWARD_PREVIOUS_MANIFEST_UNSAFE",
+    )
+    if sha256_bytes(previous_raw) != parent["manifest_sha256"]:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PREVIOUS_MANIFEST_MISMATCH")
+    try:
+        previous_payload = json.loads(previous_raw.decode("utf-8"))
+        previous_installed_at = parse_timestamp(
+            previous_payload.get("installed_at") if isinstance(previous_payload, dict) else ""
+        ).isoformat()
+    except (AttributeError, TypeError, UnicodeDecodeError, ValueError) as exc:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_MANIFEST_INVALID") from exc
+    if previous_installed_at != parent["runtime_installed_at"]:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_PREVIOUS_MANIFEST_MISMATCH")
+    current_payload, current_raw = _json_file(MANIFEST_PATH)
+    if sha256_bytes(current_raw) != binding["manifest_sha256"]:
+        raise ShadowGateError("SHADOW_RUNTIME_MANIFEST_CHANGED")
+    ranking_core_sha = _ranking_core_digest(current_payload)
+    if _ranking_core_digest(previous_payload) != ranking_core_sha:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_RANKING_CORE_CHANGED")
+
+    # The private benchmark pinned on day one must pass again on this Runtime
+    # after it was installed under the published baseline.
+    start = next((row for row in _shadow_start_rows() if row[2] == root_start_digest), None)
+    if start is None:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_START_ATTESTATION_MISSING")
+    pins = {key: start[1].get(key) for key in SHADOW_EPOCH_BENCHMARK_FIELDS}
+    not_before = max(rolled_back_at, installed_at)
+    benchmarks = [
+        row
+        for row in _carryforward_benchmark_rows()
+        if all(row[1].get(key) == binding[key] for key in SHADOW_RUNTIME_BINDING_FIELDS)
+        and row[1].get("production_config_sha256") == original_sha
+        and all(row[1].get(key) == value for key, value in pins.items())
+        and parse_timestamp(row[1]["created_at"]) >= not_before
+        and _carryforward_benchmark_passes(row[1])
+    ]
+    if not benchmarks:
+        raise ShadowGateError("SHADOW_CARRYFORWARD_BENCHMARK_MISSING")
+    _benchmark_path, _benchmark_payload, benchmark_sha = max(
+        benchmarks,
+        key=lambda row: parse_timestamp(row[1]["created_at"]),
+    )
+
+    canary = _execute_stale_canary()
+    evidence_payload = {
+        "schema_version": 1,
+        "kind": "cutover-carryforward",
+        "status": "passed",
+        "basis": "runtime-upgrade",
+        "created_at": utc_now(),
+        "shadow_started_at": fields["shadow_started_at"],
+        "start_attestation_sha256": root_start_digest,
+        "root_cutover_evidence_sha256": root_sha,
+        "parent_evidence_sha256": parent_sha,
+        "parent_evidence_file": str(parent_path),
+        "parent_manifest_sha256": str(parent["manifest_sha256"]),
+        "parent_runtime_installed_at": str(parent["runtime_installed_at"]),
+        "rollback_attestation_sha256": rollback_sha,
+        "rolled_back_config_sha256": rolled_sha,
+        "from_config_sha256": original_sha,
+        "production_config_sha256": original_sha,
+        "ranking_core_sha256": ranking_core_sha,
+        "ranking_core_file_count": (
+            len(CARRYFORWARD_RANKING_CORE_FILES) + len(CARRYFORWARD_RANKING_CORE_SUPPORT_FILES)
+        ),
+        "benchmark_attestation_sha256": benchmark_sha,
+        "canary": canary,
+        **binding,
+    }
+    _validate_carryforward_evidence_shape(evidence_payload)
+    backup = Path(backup_path).expanduser().resolve()
+    _exclusive_copy(backup, original)
+    evidence_path, evidence_sha = _exclusive_json("cutover-carryforward", evidence_payload)
+    migrated = render_cutover_config(
+        original,
+        evidence_sha256=evidence_sha,
+        evidence_file=str(evidence_path),
+        backup_file=str(backup),
+        from_config_sha256=original_sha,
+        shadow_started_at=fields["shadow_started_at"],
+        runtime_installed_at=binding["runtime_installed_at"],
+        manifest_sha256=binding["manifest_sha256"],
+        cutover_at=utc_now(),
+    )
+    try:
+        _atomic_config(migrated, expected=original)
+        config = load_config()
+        verified = verify_cutover_config(migrated, config, expected_config_sha256=original_sha)
+        if not verified.get("ok"):
+            raise ShadowGateError(str(verified.get("reason_code") or "SHADOW_CARRYFORWARD_VERIFY_FAILED"))
+    except Exception as exc:
+        # Same exact-bytes compensation as cutover: never overwrite a
+        # concurrent config edit while handling a failed carry-forward.
+        rolled_back = False
+        try:
+            current = _regular_bytes(target, max_bytes=2 * 1024 * 1024)
+            if current == migrated:
+                _atomic_config(original, expected=migrated)
+                rolled_back = True
+            elif current == original:
+                rolled_back = True
+        except (OSError, ShadowGateError):
+            rolled_back = False
+        _exclusive_json("carryforward-failure", {
+            "schema_version": 1,
+            "kind": "carryforward-failure",
+            "created_at": utc_now(),
+            "manifest_sha256": binding["manifest_sha256"],
+            "runtime_installed_at": binding["runtime_installed_at"],
+            "carryforward_evidence_sha256": evidence_sha,
+            "rolled_back": rolled_back,
+            "reason_code": hashlib.sha256(type(exc).__name__.encode("ascii")).hexdigest(),
+        })
+        raise ShadowGateError(
+            "SHADOW_CARRYFORWARD_ROLLED_BACK" if rolled_back else "SHADOW_CARRYFORWARD_RECOVERY_REQUIRED"
+        ) from exc
+    return {
+        "ok": True,
+        "status": "carried_forward",
+        "ranking_version": "hybrid-v2",
+        "stale_adoption_enforcement": "enforce",
+        "metadata_enforcement": "enforce",
+        "cutover_evidence_sha256": evidence_sha,
+        "parent_evidence_sha256": parent_sha,
+        "root_cutover_evidence_sha256": root_sha,
+        "rollback_attestation_sha256": rollback_sha,
+        "benchmark_attestation_sha256": benchmark_sha,
+        "ranking_core_sha256": ranking_core_sha,
+        "config_sha256": sha256_bytes(migrated),
+        "backup_sha256": original_sha,
+        **binding,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Seven-day Hybrid v2 and stale-adoption cutover gate.")
-    parser.add_argument("--actor", choices=("codex", "claude", "human", "migration", "test"), default=os.environ.get("MEMORY_ACTOR", "codex"))
+    parser.add_argument("--actor", choices=(*agent_hosts.AGENT_HOSTS, *agent_hosts.MAINTENANCE_ACTORS), default=os.environ.get("MEMORY_ACTOR", "codex"))
     parser.add_argument("--json", action="store_true")
     actions = parser.add_subparsers(dest="action", required=True)
     start = actions.add_parser("start")
@@ -3122,6 +3915,10 @@ def parse_args() -> argparse.Namespace:
     cutover_parser.add_argument("--config-backup", required=True)
     rollback_parser = actions.add_parser("rollback")
     rollback_parser.add_argument("--config-backup", required=True)
+    carryforward_parser = actions.add_parser("carryforward")
+    carryforward_parser.add_argument("--rolled-back-config", required=True)
+    carryforward_parser.add_argument("--previous-manifest", required=True)
+    carryforward_parser.add_argument("--config-backup", required=True)
     return parser.parse_args()
 
 
@@ -3147,6 +3944,13 @@ def main() -> int:
             payload = run_stale_canary(actor=args.actor)
         elif args.action == "cutover":
             payload = cutover(actor=args.actor, backup_path=args.config_backup)
+        elif args.action == "carryforward":
+            payload = carryforward(
+                actor=args.actor,
+                rolled_back_config=args.rolled_back_config,
+                previous_manifest=args.previous_manifest,
+                backup_path=args.config_backup,
+            )
         else:
             payload = rollback(actor=args.actor, backup_path=args.config_backup)
     except (OSError, ValueError, sqlite3.Error, RuntimeTransitionError, ShadowGateError) as exc:

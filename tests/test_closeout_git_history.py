@@ -511,6 +511,10 @@ class CloseoutReconcileStatusTests(unittest.TestCase):
         self.assertEqual(findings, [])
         self.assertEqual(warnings, [])
         self.assertEqual(search.call_args.kwargs["current_project"], "project-a")
+        # Duplicate detection is not retrieval: it must never enter the
+        # writing task's search log, or the shadow gate waits for a use
+        # declaration about candidates the agent never saw.
+        self.assertIs(search.call_args.kwargs["read_only"], True)
 
     def test_frontmatter_boilerplate_is_not_used_as_fallback_summary(self) -> None:
         note = self.vault / "项目" / "new-project.md"
@@ -696,18 +700,18 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         )
         self.note.write_bytes(note_bytes)
         self.index.write_bytes(index_bytes)
-        unrelated = self.root / ".ailu" / "conversation-writer.json"
+        unrelated = self.root / ".studio" / "conversation-writer.json"
         unrelated_stage = ""
         if stage_unrelated:
             unrelated.parent.mkdir()
             unrelated.write_bytes(b'{"owner":"external-v1"}\n')
-            git(self.root, "add", ".ailu/conversation-writer.json")
+            git(self.root, "add", ".studio/conversation-writer.json")
             unrelated_stage = git(
                 self.root,
                 "ls-files",
                 "--stage",
                 "--",
-                ".ailu/conversation-writer.json",
+                ".studio/conversation-writer.json",
             )
         with mock.patch.object(
             self.module,
@@ -925,6 +929,86 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
                 for path in Path(transaction["manifest_path"]).parent.iterdir()
             )
         )
+
+    def test_aborted_before_head_publish_accepts_rolled_back_base_and_rejects_third_state(self) -> None:
+        base_index = self.index.read_bytes()
+        note_bytes = b"# Rules\n\nApproved before HEAD publish.\n"
+        index_bytes = (
+            b"<!-- agent-memory-generated-index:v1 -->\n"
+            b"# Generated Index\n\nGenerated before timeout.\n"
+        )
+        self.note.write_bytes(note_bytes)
+        self.index.write_bytes(index_bytes)
+        git(self.root, "add", "Agent记忆/AGENTS.md", "Agent记忆/INDEX.md")
+        git(self.root, "commit", "-qm", "target object")
+        target_head = git(self.root, "rev-parse", "HEAD")
+        git(self.root, "reset", "--mixed", self.baseline)
+        snapshots, failure = self.module._snapshot_commit_files(
+            [self.note, self.index],
+            {
+                self.note: hashlib.sha256(note_bytes).hexdigest(),
+                self.index: hashlib.sha256(index_bytes).hexdigest(),
+            },
+        )
+        self.assertIsNone(failure)
+        deadline = self.module.time.monotonic() + self.module.GIT_INDEX_SYNC_DEADLINE_SECONDS
+        transaction = self.module._prepare_real_index_sync(
+            snapshots,
+            expected_head=self.baseline,
+            target_head=target_head,
+            deadline=deadline,
+        )
+        # Simulate resolve_generated_index_transaction rolling INDEX.md back to base.
+        self.index.write_bytes(base_index)
+
+        # A third worktree state must still fail closed before recording any outcome.
+        self.note.write_bytes(b"# Rules\n\nUnexpected third edit.\n")
+        blocked = self.module.recover_closeout_index_transactions()
+        self.assertFalse(blocked["ok"], blocked)
+        self.assertEqual(blocked["detail"], "GIT_INDEX_OWNED_WORKTREE_DRIFT")
+        self.assertFalse(Path(transaction["outcome_path"]).exists())
+
+        # Restoring the exact proposal bytes while INDEX.md is rolled back to base recovers cleanly.
+        self.note.write_bytes(note_bytes)
+        recovered = self.module.recover_closeout_index_transactions()
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["aborted"], 1)
+        self.assertTrue(Path(transaction["outcome_path"]).is_file())
+
+    def test_pending_manifest_gets_fresh_deadline_after_terminal_manifest_scan(self) -> None:
+        first_tx, first_held, _ = self.prepare_pending_index_sync_before_head_publish()
+        self.module._record_and_release_held_index_outcome(
+            first_tx,
+            first_held,
+            "aborted_before_head_publish",
+        )
+        second_tx, second_held, _ = self.prepare_pending_index_sync_before_head_publish()
+        self.module._release_held_index_lock(second_held)
+        real_compact = self.module._compact_terminal_index_candidate
+        fake_now = [1000.0]
+
+        def fake_monotonic() -> float:
+            return fake_now[0]
+
+        def slow_terminal_compact(**kwargs):
+            # Advance monotonic clock past GIT_INDEX_SYNC_DEADLINE_SECONDS during terminal scan.
+            fake_now[0] += self.module.GIT_INDEX_SYNC_DEADLINE_SECONDS + 5.0
+            return real_compact(**kwargs)
+
+        with (
+            mock.patch.object(self.module.time, "monotonic", side_effect=fake_monotonic),
+            mock.patch.object(
+                self.module,
+                "_compact_terminal_index_candidate",
+                side_effect=slow_terminal_compact,
+            ),
+        ):
+            recovered = self.module.recover_closeout_index_transactions()
+
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(recovered["terminal_skipped"], 1)
+        self.assertEqual(recovered["aborted"], 1)
+        self.assertTrue(Path(second_tx["outcome_path"]).is_file())
 
     def test_recovery_releases_exact_owned_lock_when_manifest_load_fails(self) -> None:
         transaction, _held, _target_head = (
@@ -1360,12 +1444,12 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         self.assertEqual(git(self.root, "status", "--porcelain", "--", "Agent记忆"), "")
 
     def test_initial_generated_index_migration_preserves_unrelated_staged_json(self) -> None:
-        unrelated = self.root / ".ailu" / "conversation-writer.json"
+        unrelated = self.root / ".studio" / "conversation-writer.json"
         unrelated.parent.mkdir()
         unrelated_bytes = b'{"owner":"user"}\n'
         unrelated.write_bytes(unrelated_bytes)
-        git(self.root, "add", ".ailu/conversation-writer.json")
-        staged_before = git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json")
+        git(self.root, "add", ".studio/conversation-writer.json")
+        staged_before = git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json")
         generated = (
             "<!-- agent-memory-generated-index:v1 -->\n"
             "# Generated Index\n\n"
@@ -1403,15 +1487,15 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         self.assertTrue(payload["ok"], payload)
         self.assertEqual(unrelated.read_bytes(), unrelated_bytes)
         self.assertEqual(
-            git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json"),
+            git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json"),
             staged_before,
         )
         self.assertEqual(
-            git(self.root, "diff", "--cached", "--name-only", "--", ".ailu/conversation-writer.json"),
-            ".ailu/conversation-writer.json",
+            git(self.root, "diff", "--cached", "--name-only", "--", ".studio/conversation-writer.json"),
+            ".studio/conversation-writer.json",
         )
         committed_unrelated = subprocess.run(
-            ["git", "-C", str(self.root), "cat-file", "-e", f"{payload['commit']}:.ailu/conversation-writer.json"],
+            ["git", "-C", str(self.root), "cat-file", "-e", f"{payload['commit']}:.studio/conversation-writer.json"],
             capture_output=True,
             check=False,
         )
@@ -1494,7 +1578,7 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
             "",
         )
         self.assertEqual(
-            git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json"),
+            git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json"),
             unrelated_stage,
         )
         self.assertEqual(unrelated.read_bytes(), b'{"owner":"external-v1"}\n')
@@ -1533,8 +1617,8 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
             stage_unrelated=True
         )
         unrelated.write_bytes(b'{"owner":"external-v2"}\n')
-        git(self.root, "add", ".ailu/conversation-writer.json")
-        staged_before = git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json")
+        git(self.root, "add", ".studio/conversation-writer.json")
+        staged_before = git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json")
         tree = git(self.root, "rev-parse", f"{crash_head}^{{tree}}")
         drift_head = git(self.root, "commit-tree", tree, "-p", crash_head, "-m", "external head drift")
         git(self.root, "update-ref", "HEAD", drift_head, crash_head)
@@ -1545,15 +1629,15 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         self.assertFalse(recovered["ok"], recovered)
         self.assertEqual(recovered["detail"], "GIT_INDEX_HEAD_DRIFT")
         self.assertEqual(hashlib.sha256((self.root / ".git" / "index").read_bytes()).hexdigest(), index_before)
-        self.assertEqual(git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json"), staged_before)
+        self.assertEqual(git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json"), staged_before)
 
     def test_atomic_batch_recovery_never_overwrites_unrelated_staged_drift(self) -> None:
         _crash_head, unrelated, _stage = self.prepare_multi_path_index_sync_crash(
             stage_unrelated=True
         )
         unrelated.write_bytes(b'{"owner":"external-v2"}\n')
-        git(self.root, "add", ".ailu/conversation-writer.json")
-        staged_before = git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json")
+        git(self.root, "add", ".studio/conversation-writer.json")
+        staged_before = git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json")
         index_before = hashlib.sha256((self.root / ".git" / "index").read_bytes()).hexdigest()
 
         recovered = self.module.recover_closeout_index_transactions()
@@ -1561,7 +1645,7 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         self.assertFalse(recovered["ok"], recovered)
         self.assertEqual(recovered["detail"], "GIT_INDEX_UNRELATED_STAGED_DRIFT")
         self.assertEqual(hashlib.sha256((self.root / ".git" / "index").read_bytes()).hexdigest(), index_before)
-        self.assertEqual(git(self.root, "ls-files", "--stage", "--", ".ailu/conversation-writer.json"), staged_before)
+        self.assertEqual(git(self.root, "ls-files", "--stage", "--", ".studio/conversation-writer.json"), staged_before)
 
     def test_atomic_batch_recovery_blocks_owned_worktree_drift_without_index_write(self) -> None:
         _crash_head, _unrelated, _stage = self.prepare_multi_path_index_sync_crash()
@@ -1583,7 +1667,7 @@ class CloseoutCommitSnapshotTests(unittest.TestCase):
         git(self.root, "reset", "--mixed", crash_head)
         unrelated.parent.mkdir(exist_ok=True)
         unrelated.write_bytes(b'{"owner":"external-descendant"}\n')
-        git(self.root, "add", ".ailu/conversation-writer.json")
+        git(self.root, "add", ".studio/conversation-writer.json")
         git(self.root, "commit", "-qm", "unrelated external descendant")
         descendant = git(self.root, "rev-parse", "HEAD")
         self.assertNotEqual(descendant, crash_head)

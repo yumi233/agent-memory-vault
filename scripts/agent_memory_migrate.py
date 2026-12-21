@@ -26,12 +26,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+import agent_memory_hosts as agent_hosts
 from agent_memory_env import (
     RUNTIME_RELEASE_VERSION,
     WRITE_GATEWAY_CAPABILITIES,
     config_path,
     env_value,
     expand_path,
+    managed_config_integrity,
     parse_toml_fallback,
 )
 from agent_memory_lock import private_lock
@@ -60,9 +62,14 @@ from agent_memory_state import absolute_path, secure_sqlite_connect
 from agent_memory_host_automation import (
     DEFAULT_AUDIT_LAUNCHAGENT_LABEL,
     LaunchAgentSpec,
+    antigravity_hook_documents,
+    antigravity_plugin_dir,
     audit_scheduler_health,
     claude_hook_specs,
+    classify_antigravity_hooks,
+    classify_codex_hooks,
     classify_hook_event,
+    default_required_hosts,
     classify_launchagent_payload,
     codex_stop_hook_spec,
     discover_all_audit_launchagents,
@@ -1236,7 +1243,7 @@ def committed_recovery_plan(conn: sqlite3.Connection) -> dict[str, Any]:
         target = intent.canonical_target(str(row["target_rel_path"]))
         repo_path = target.path.relative_to(memory_closeout.REPO_ROOT).as_posix()
         entry = memory_closeout.GitEntry(status="M", repo_path=repo_path, path=target.path)
-        if row["actor"] not in {"codex", "claude"} or not (
+        if row["actor"] not in agent_hosts.AGENT_HOST_SET or not (
             memory_closeout._other_session_committed_history_is_exact_validated(
                 entry, claim_rows=claims, current_head=head, dirty_repo_paths=set(),
                 allow_expired_for_maintenance=True,
@@ -1798,6 +1805,48 @@ def _write_gateway_upgradeable(payload: dict[str, Any]) -> bool:
     )
 
 
+def _write_gateway_actor_upgradeable(payload: dict[str, Any]) -> bool:
+    """Return whether only an exact previous ``canonical_actors`` list differs.
+
+    A managed upgrade appends a newly supported interactive host.  Only an
+    exact former list is accepted as the source; any other value stays a hard
+    ``WRITE_GATEWAY_INVALID`` blocker.
+    """
+
+    gateway = payload.get("write_gateway")
+    if not isinstance(gateway, dict):
+        return False
+    return (
+        str(gateway.get("mode", "")).strip().lower() == "enforce"
+        and gateway.get("writer_protocol_version") == WRITER_PROTOCOL_VERSION
+        and gateway.get("state_schema_required") in {STATE_SCHEMA_VERSION - 1, STATE_SCHEMA_VERSION}
+        and agent_hosts.is_previous_canonical_writer_list(gateway.get("canonical_actors"))
+        and gateway.get("path_fencing") is True
+        and gateway.get("claims_are_projection") is True
+        and gateway.get("full_vault") is True
+    )
+
+
+def _upgrade_write_gateway_canonical_actors(text: str) -> str:
+    section = re.search(
+        r"(?ms)^\[write_gateway\][^\r\n]*(?:\r?\n)(.*?)(?=^\[|\Z)",
+        text,
+    )
+    if section is None:
+        raise ValueError("WRITE_GATEWAY_INVALID")
+    body = section.group(1)
+    current = json.dumps(list(agent_hosts.CANONICAL_WRITER_ACTORS))
+    replaced, count = re.subn(
+        r"(?m)^(\s*canonical_actors\s*=\s*)\[[^\]\r\n]*\](\s*(?:#.*)?$)",
+        lambda match: f"{match.group(1)}{current}{match.group(2)}",
+        body,
+        count=1,
+    )
+    if count != 1:
+        raise ValueError("WRITE_GATEWAY_INVALID")
+    return text[: section.start(1)] + replaced + text[section.end(1) :]
+
+
 def _upgrade_write_gateway_state_schema(text: str) -> str:
     section = re.search(
         r"(?ms)^\[write_gateway\][^\r\n]*(?:\r?\n)(.*?)(?=^\[|\Z)",
@@ -2010,6 +2059,7 @@ def _runtime_config_health() -> dict[str, Any]:
         "runtime_python": python_identity,
         "semantic_enabled": semantic.get("enabled") is True,
         "semantic_mode": semantic_mode,
+        "ranking_version": semantic.get("ranking_version"),
         "audit_launchagent_label": str(
             host.get("audit_launchagent_label", DEFAULT_AUDIT_LAUNCHAGENT_LABEL)
         ),
@@ -2020,6 +2070,37 @@ def _runtime_config_health() -> dict[str, Any]:
             )
         ),
     }
+
+
+def _ready_config_attestation_sha256(config: dict[str, Any], manifest: dict[str, Any]) -> str:
+    if config.get("ranking_version") != "hybrid-v2":
+        return str(config["sha256"])
+
+    # Hybrid v2 is an exact, evidence-backed transform of an installed config.
+    # Re-attesting the host must retain that baseline. Attesting the transformed
+    # bytes directly would make the existing cutover evidence stop verifying.
+    marker = _runtime_json_object(
+        Path("config/runtime-transition.json"),
+        "RUNTIME_TRANSITION_MARKER_INVALID",
+    )
+    attestation = marker.get("preflight_attestation")
+    if (
+        marker.get("phase") not in {"ready", "preflight"}
+        or not isinstance(attestation, dict)
+        or any(
+            attestation.get(field) != manifest[field]
+            for field in ("manifest_sha256", "bundle_sha256", "install_id", "runtime_anchor_sha256")
+        )
+    ):
+        raise ValueError("SHADOW_CUTOVER_ATTESTATION_REQUIRED")
+    integrity = managed_config_integrity(marker)
+    if (
+        not integrity.get("ok")
+        or integrity.get("config_sha256") != config["sha256"]
+        or not integrity.get("shadow_cutover_integrity", {}).get("ok")
+    ):
+        raise ValueError("SHADOW_CUTOVER_ATTESTATION_REQUIRED")
+    return str(attestation["config_sha256"])
 
 
 def config_migration_plan(*, planned_runtime_root: Path | None = None) -> dict[str, Any]:
@@ -2035,12 +2116,16 @@ def config_migration_plan(*, planned_runtime_root: Path | None = None) -> dict[s
     gateway = payload.get("write_gateway")
     if isinstance(gateway, dict):
         operations: list[str] = []
+        migrated = original
+        if _write_gateway_actor_upgradeable(payload):
+            migrated = _upgrade_write_gateway_canonical_actors(migrated)
+            operations.append("UPGRADE_WRITE_GATEWAY_CANONICAL_ACTORS")
+            payload = _load_toml_text(migrated)
         if _write_gateway_upgradeable(payload):
-            migrated = _upgrade_write_gateway_state_schema(original)
+            migrated = _upgrade_write_gateway_state_schema(migrated)
             operations.append("UPGRADE_WRITE_GATEWAY_STATE_SCHEMA_V4")
         else:
             _write_gateway_health(payload)
-            migrated = original
         migrated, obsolete_actor_removed = _remove_obsolete_write_gateway_actor_key(migrated)
         if obsolete_actor_removed:
             operations.append("REMOVE_WRITE_GATEWAY_LEGACY_ACTOR")
@@ -2070,7 +2155,7 @@ def config_migration_plan(*, planned_runtime_root: Path | None = None) -> dict[s
             'mode = "enforce"\n'
             "writer_protocol_version = 2\n"
             f"state_schema_required = {STATE_SCHEMA_VERSION}\n"
-            'canonical_actors = ["codex", "claude", "ailu"]\n'
+            f"canonical_actors = {json.dumps(list(agent_hosts.CANONICAL_WRITER_ACTORS))}\n"
             "path_fencing = true\n"
             "claims_are_projection = true\n"
             "full_vault = true\n"
@@ -2874,7 +2959,7 @@ def _event_entries(payload: dict[str, Any], event: str) -> list[dict[str, Any]]:
 def _canonical_required_hosts(required_hosts: tuple[str, ...]) -> tuple[str, ...]:
     """Return the stable host-policy representation written to readiness."""
 
-    if any(host not in {"codex", "claude"} for host in required_hosts):
+    if any(host not in agent_hosts.AGENT_HOST_SET for host in required_hosts):
         raise ValueError("HOST_HOOK_POLICY_INVALID")
     return tuple(sorted(set(required_hosts)))
 
@@ -2908,13 +2993,18 @@ def _host_hook_health(*, no_host_hooks: bool, required_hosts: tuple[str, ...], r
         if not isinstance(features, dict) or features.get("hooks") is not True:
             raise ValueError("CODEX_HOOKS_DISABLED")
         result["codex"] = {
+            # Both digests are diagnostic provenance only.  Readiness depends
+            # on the semantic Stop route and ``features.hooks = true``; Codex
+            # legitimately rewrites unrelated settings and user Hooks.
             "hooks_sha256": _sha256_file(hooks),
             "config_sha256": _sha256_file(codex_config),
-            # Only this managed setting is part of the readiness contract.
-            # The full digest remains diagnostic provenance; Codex legitimately
-            # rewrites unrelated model, effort, and service-tier settings.
             "config_hooks_enabled": True,
             "classification": codex_health,
+            "semantic_routes": classify_codex_hooks(
+                codex_payload.get("hooks", {}),
+                runtime_python=runtime_python,
+                runtime_root=RUNTIME_ROOT,
+            ),
         }
     if "claude" in required_hosts:
         settings = Path.home() / ".claude" / "settings.json"
@@ -2940,6 +3030,25 @@ def _host_hook_health(*, no_host_hooks: bool, required_hosts: tuple[str, ...], r
         result["claude"] = {
             "settings_sha256": _sha256_file(settings),
             "classification": claude_health,
+        }
+    if "antigravity" in required_hosts:
+        documents = antigravity_hook_documents()
+        antigravity_health = classify_antigravity_hooks(
+            documents,
+            runtime_python=runtime_python,
+            runtime_root=RUNTIME_ROOT,
+        )
+        if not antigravity_health["healthy"]:
+            raise ValueError("ANTIGRAVITY_HOOKS_INVALID")
+        plugin_hooks = antigravity_plugin_dir() / "hooks.json"
+        result["antigravity"] = {
+            # Diagnostic provenance; readiness re-classifies every document.
+            "plugin_hooks_sha256": _sha256_file(plugin_hooks),
+            "documents": [
+                {"label": str(item.get("label", "")), "managed": bool(item.get("managed"))}
+                for item in documents
+            ],
+            "semantic_routes": antigravity_health,
         }
     return result
 
@@ -3061,6 +3170,7 @@ def _publish_runtime_ready(*, attestation: dict[str, Any]) -> dict[str, Any]:
 def publish_ready_preflight(*, no_host_hooks: bool, required_hosts: tuple[str, ...]) -> dict[str, Any]:
     initial_manifest = _runtime_manifest_health()
     initial_config = _runtime_config_health()
+    attested_config_sha256 = _ready_config_attestation_sha256(initial_config, initial_manifest)
     audit = verify_audit()
     if not audit["ok"]:
         return audit
@@ -3192,7 +3302,7 @@ def publish_ready_preflight(*, no_host_hooks: bool, required_hosts: tuple[str, .
             "runtime_anchor_sha256": terminal_manifest["runtime_anchor_sha256"],
             "manifest_sha256": terminal_manifest["manifest_sha256"],
             "runtime_files_verified": terminal_manifest["files_verified"],
-            "config_sha256": terminal_config["sha256"],
+            "config_sha256": attested_config_sha256,
             "memory_root": terminal_config["memory_root"],
             "git_root": terminal_config["git_root"],
             "state_db": str(STATE_DB),
@@ -3233,6 +3343,7 @@ def publish_ready_preflight(*, no_host_hooks: bool, required_hosts: tuple[str, .
         if (
             publish_manifest["manifest_sha256"] != terminal_manifest["manifest_sha256"]
             or publish_config["sha256"] != terminal_config["sha256"]
+            or _ready_config_attestation_sha256(publish_config, publish_manifest) != attested_config_sha256
             or publish_config["runtime_python"] != terminal_config["runtime_python"]
             or publish_hooks != terminal_hooks
             or publish_scheduler != terminal_scheduler
@@ -3315,14 +3426,17 @@ def parse_args() -> argparse.Namespace:
     hooks.add_argument(
         "--require-host-hooks",
         action="store_true",
-        help="Require and attest both Codex and Claude lifecycle hooks.",
+        help=(
+            "Require and attest every installed interactive host's lifecycle "
+            "hooks: Codex and Claude, plus Antigravity where ~/.gemini/config exists."
+        ),
     )
     hooks.add_argument(
         "--require-host-hook",
         action="append",
-        choices=("codex", "claude"),
+        choices=agent_hosts.AGENT_HOSTS,
         default=[],
-        help="Require one host's structured lifecycle hook; repeat for both.",
+        help="Require one host's structured lifecycle hook; repeat for each host.",
     )
     hooks.add_argument(
         "--no-host-hooks",
@@ -3402,6 +3516,11 @@ def main() -> int:
                 planned_runtime_root=absolute_path(planned_root_raw) if planned_root_raw else None,
             )
             report.pop("_migrated_text", None)
+            # Read-only: whether publishing a different Runtime under this
+            # config would orphan an active, Runtime-bound cutover.
+            import agent_memory_shadow
+
+            report["runtime_upgrade_transition"] = agent_memory_shadow.upgrade_transition_report()
             payload = report
         elif args.action == "config-apply":
             with migration_lock():
@@ -3428,7 +3547,7 @@ def main() -> int:
                 payload = publish_ready_preflight(
                     no_host_hooks=args.no_host_hooks,
                     required_hosts=_canonical_required_hosts(tuple(
-                        ("codex", "claude")
+                        default_required_hosts()
                         if args.require_host_hooks
                         else args.require_host_hook
                     )),

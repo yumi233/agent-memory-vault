@@ -49,9 +49,44 @@ class DoctorV4ReadOnlyGatesTests(unittest.TestCase):
             result = doctor.shadow_lifecycle_doctor_check()
         self.assertEqual(result["status"], "fail")
 
+    def test_late_use_declaration_waits_instead_of_failing_doctor(self) -> None:
+        # A session that has not yet declared candidate use must not make
+        # Doctor fail (that stalls content-migrate and publish-ready checks);
+        # the shadow gate itself still refuses cutover until it is declared.
+        with (
+            mock.patch.object(doctor, "SEMANTIC_CONFIG", {"ranking_version": "hybrid-v2-shadow"}),
+            mock.patch("agent_memory_shadow.shadow_status", return_value={
+                "ok": False, "status": "observing",
+                "gate_failures": ["SHADOW_MINIMUM_DURATION_NOT_MET", "SHADOW_CANDIDATE_DISPOSITION_MISSING"],
+            }),
+        ):
+            result = doctor.shadow_lifecycle_doctor_check()
+        self.assertEqual(result["status"], "warn")
+        self.assertIn("SHADOW_CANDIDATE_DISPOSITION_MISSING", result["detail"]["gate_failures"])
+        self.assertFalse(result["detail"]["production_acceptance_complete"])
+
     def test_legacy_ranking_does_not_require_shadow(self) -> None:
         with mock.patch.object(doctor, "SEMANTIC_CONFIG", {"ranking_version": "hybrid-v1"}):
             self.assertEqual(doctor.shadow_lifecycle_doctor_check()["status"], "pass")
+
+    def test_production_v2_requires_a_cutover_that_verifies_for_this_runtime(self) -> None:
+        with (
+            mock.patch.object(doctor, "SEMANTIC_CONFIG", {"ranking_version": "hybrid-v2"}),
+            mock.patch("agent_memory_shadow.cutover_active", return_value=True),
+        ):
+            result = doctor.shadow_lifecycle_doctor_check()
+        self.assertEqual(result["status"], "pass")
+        self.assertTrue(result["detail"]["cutover_verified"])
+
+        # e.g. a Runtime replaced without the managed rollback/carry-forward:
+        # every production search would now fail closed.
+        with (
+            mock.patch.object(doctor, "SEMANTIC_CONFIG", {"ranking_version": "hybrid-v2"}),
+            mock.patch("agent_memory_shadow.cutover_active", return_value=False),
+        ):
+            result = doctor.shadow_lifecycle_doctor_check()
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["detail"]["reason_code"], "SHADOW_CUTOVER_ATTESTATION_INVALID")
 
     def _note(self, title: str, project_id: str) -> str:
         return (

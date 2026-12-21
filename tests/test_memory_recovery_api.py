@@ -15,7 +15,7 @@ for entry in (REPO_ROOT / "scripts", REPO_ROOT / "tests"):
         sys.path.insert(0, str(entry))
 
 import install_runtime
-from test_studio_memory_write import AiluWriteSandbox, run
+from test_studio_memory_write import GatewayWriteSandbox, run
 
 
 CLAIM_RELEASE_FAILURE_HELPER = r"""
@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path.cwd() / "scripts"))
 import agent_memory_write as memory_write
 
-memory_write.ACTOR = "ailu"
+memory_write.ACTOR = "codex"
 
 def fail_claim_release(*_args, **_kwargs):
     raise OSError("simulated claim projection failure")
@@ -49,7 +49,7 @@ else:
 
 class MemoryRecoveryApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.box = AiluWriteSandbox()
+        self.box = GatewayWriteSandbox()
 
     def tearDown(self) -> None:
         self.box.close()
@@ -70,17 +70,17 @@ class MemoryRecoveryApiTests(unittest.TestCase):
             "knowledge_kind": "rule",
             "asserted_by": "user",
             "evidence_ref": f"conversation:{token}",
-            "current_project": "ailu",
-            "app_id": "ailu",
-            "project_id": "ailu",
+            "current_project": "studio",
+            "app_id": "studio",
+            "project_id": "studio",
         }
         read_process, read = self.box.write(
             "read-target",
             {
                 "schema_version": 2,
                 "target_relative_path": target,
-                "app_id": "ailu",
-                "project_id": "ailu",
+                "app_id": "studio",
+                "project_id": "studio",
             },
             session=session,
         )
@@ -127,7 +127,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         }
 
     def test_status_and_list_are_session_scoped_and_physically_read_only(self) -> None:
-        session = "ailu-recovery-session"
+        session = "gateway-recovery-session"
         _, prepared = self._prepare(
             "recoverystatus94731",
             "项目/RecoveryStatus.md",
@@ -150,13 +150,13 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         wrong_process, wrong_payload = self.box.write(
             "status",
             {"schema_version": 2, "proposal_id": prepared["proposal_id"]},
-            session="another-ailu-session",
+            session="another-gateway-session",
             extra_env={"AGENT_MEMORY_OBSERVABILITY_ENABLED": "true"},
         )
         other_process, other_payload = self.box.write(
             "list",
             {"schema_version": 2, "limit": 20},
-            session="another-ailu-session",
+            session="another-gateway-session",
             extra_env={"AGENT_MEMORY_OBSERVABILITY_ENABLED": "true"},
         )
 
@@ -176,7 +176,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertEqual(self._state_hashes(), before)
 
     def test_completed_apply_and_cancel_replay_the_original_receipts(self) -> None:
-        completed_session = "ailu-completed-recovery"
+        completed_session = "gateway-completed-recovery"
         completed_target = "项目/CompletedRecovery.md"
         request, prepared = self._prepare(
             "completedrecovery94731",
@@ -237,7 +237,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertTrue(status["receipt_verified"])
         self.assertTrue(status["receipt"]["git_blob_verified"])
 
-        cancelled_session = "ailu-cancelled-recovery"
+        cancelled_session = "gateway-cancelled-recovery"
         cancel_request, cancel_prepared = self._prepare(
             "cancelledrecovery94731",
             "项目/CancelledRecovery.md",
@@ -291,7 +291,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertEqual(cancelled_apply["receipt"], cancelled["receipt"])
 
     def test_cancel_receipt_survives_claim_projection_failure_and_replay(self) -> None:
-        session = "ailu-cancel-claim-failure"
+        session = "gateway-cancel-claim-failure"
         _, prepared = self._prepare(
             "cancelclaimfailure94731",
             "项目/CancelClaimFailure.md",
@@ -325,7 +325,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertEqual(first["receipt"]["outcome"], "cancelled")
 
     def test_status_rejects_a_tampered_terminal_receipt(self) -> None:
-        session = "ailu-tampered-receipt"
+        session = "gateway-tampered-receipt"
         request, prepared = self._prepare(
             "tamperedreceipt94731",
             "项目/TamperedReceipt.md",
@@ -360,7 +360,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "WAL sidecar preservation is POSIX-tested")
     def test_status_fails_closed_on_active_wal_without_changing_sidecars(self) -> None:
-        session = "ailu-active-wal"
+        session = "gateway-active-wal"
         _, prepared = self._prepare(
             "activewal94731",
             "项目/ActiveWal.md",
@@ -388,13 +388,16 @@ class MemoryRecoveryApiTests(unittest.TestCase):
                 session=session,
             )
             self.assertEqual(process.returncode, 2)
-            self.assertEqual(payload["reason_code"], "RUNTIME_TRANSITION_INCOMPLETE")
+            # Live WAL frames from a concurrent writer are reported as a
+            # retryable busy state, never as an incomplete migration.
+            self.assertEqual(payload["reason_code"], "STATE_SNAPSHOT_BUSY")
+            self.assertIs(payload.get("retryable"), True)
             self.assertEqual(self._state_hashes(), before)
         finally:
             connection.close()
 
     def test_list_supports_status_filter_and_stable_cursor(self) -> None:
-        session = "ailu-list-pagination"
+        session = "gateway-list-pagination"
         prepared_ids: list[str] = []
         for index in range(3):
             _, prepared = self._prepare(
@@ -428,7 +431,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertEqual(second["next_cursor"], "")
 
     def test_validated_written_proposal_reports_resume_closeout(self) -> None:
-        session = "ailu-resume-closeout"
+        session = "gateway-resume-closeout"
         request, prepared = self._prepare(
             "resumecloseout94731",
             "项目/ResumeCloseout.md",
@@ -457,7 +460,7 @@ class MemoryRecoveryApiTests(unittest.TestCase):
         self.assertEqual(status["target_state"], "final")
         self.assertEqual(status["recovery_action"], "resume_closeout")
 
-    def test_manifest_declares_ailu_runtime_2_1_capabilities(self) -> None:
+    def test_manifest_declares_runtime_2_1_capabilities(self) -> None:
         manifest = install_runtime.expected_manifest(self.box.runtime)
         self.assertEqual(manifest["release_version"], "2.1.0")
         self.assertEqual(manifest["state_schema_required"], 4)
